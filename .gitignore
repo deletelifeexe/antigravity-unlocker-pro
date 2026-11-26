@@ -1,0 +1,29 @@
+# Build artifacts
+target/
+**/*.rs.bk
+*.pdb
+*.exe
+*.dll
+
+# Archives & temp files
+*.zip
+*.7z
+*.tar.gz
+*.tmp
+
+# Local backups, logs, and runtime state
+*.bak
+*.log
+state.json
+
+# Secrets & environment files
+.env
+.env.*
+
+# Editor & IDE configs
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

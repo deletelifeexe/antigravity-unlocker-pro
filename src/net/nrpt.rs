@@ -16,6 +16,7 @@ pub const ANTIGRAVITY_DOMAINS: &[&str] = &[
 const OUR_RULE_PREFIX: &str = "AUP_";
 
 /// Our canonical rule name (Windows NRPT) and drop-in file name (Linux systemd-resolved).
+#[allow(dead_code)]
 const OUR_RULE_NAME: &str = "AUP_Antigravity";
 #[allow(dead_code)]
 const OUR_RESOLVED_DROPIN: &str = "99-antigravity-unlocker.conf";
@@ -501,10 +502,9 @@ mod imp {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if (name.starts_with(OUR_RULE_PREFIX) || name.starts_with("aup-"))
                     && name.ends_with(".conf")
+                    && std::fs::remove_file(entry.path()).is_ok()
                 {
-                    if std::fs::remove_file(entry.path()).is_ok() {
-                        removed = true;
-                    }
+                    removed = true;
                 }
             }
         }

@@ -43,6 +43,7 @@ pub struct BinaryInfo {
 }
 
 /// Trace kind for third-party unlocker artifacts.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThirdPartyTraceKind {
     ActiveService,

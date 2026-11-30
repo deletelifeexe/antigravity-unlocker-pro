@@ -479,6 +479,7 @@ mod tests {
 
     /// Build a minimal valid PE file containing the given payloads at known
     /// offsets.  The result is a valid PE that passes `validate_pe`.
+    #[allow(dead_code)]
     fn make_pe(payloads: &[(&[u8], usize)]) -> Vec<u8> {
         let size = 512;
         let mut buf = vec![0u8; size];

@@ -11,7 +11,14 @@ const END_MARKER: &str = "# END ANTIGRAVITY-UNLOCKER-PRO";
 
 /// Default path to the system hosts file.
 pub fn hosts_path() -> PathBuf {
-    PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
+    #[cfg(target_os = "windows")]
+    {
+        PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        PathBuf::from("/etc/hosts")
+    }
 }
 
 /// The four Antigravity API domains.

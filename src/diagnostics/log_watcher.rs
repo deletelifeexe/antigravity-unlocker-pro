@@ -79,12 +79,44 @@ const TAIL_BYTES: u64 = 64 * 1024;
 /// Find candidate Antigravity log directories and inspect the most recent log tail.
 pub fn inspect_latest_logs() -> LogObservation {
     let mut dirs = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        dirs.push(PathBuf::from(appdata).join("Antigravity").join("logs"));
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("Antigravity").join("logs"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(local).join("Antigravity"));
+        }
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        dirs.push(PathBuf::from(local).join("Antigravity"));
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var("HOME").ok().filter(|s| !s.trim().is_empty());
+        let config_dir = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| PathBuf::from(h).join(".config")));
+        let data_dir = std::env::var("XDG_DATA_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| PathBuf::from(h).join(".local/share")));
+
+        if let Some(cfg) = config_dir {
+            dirs.push(cfg.join("Antigravity").join("logs"));
+            dirs.push(cfg.join("antigravity").join("logs"));
+        }
+        if let Some(data) = data_dir {
+            dirs.push(data.join("Antigravity"));
+            dirs.push(data.join("antigravity"));
+        }
+        if let Some(h) = home {
+            dirs.push(PathBuf::from(h).join(".cache/Antigravity/logs"));
+        }
     }
+
     inspect_logs_in_dirs(&dirs)
 }
 

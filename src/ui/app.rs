@@ -139,9 +139,22 @@ impl UnlockerApp {
             active_proxy: None,
             active_dns: None,
             session_logs: vec![format!(
-                "Antigravity Unlocker Pro v{} (UAC: {})",
+                "Antigravity Unlocker Pro v{} ({}: {})",
                 env!("CARGO_PKG_VERSION"),
-                if is_admin { "admin" } else { "standard" }
+                if cfg!(target_os = "linux") {
+                    "Privilege"
+                } else {
+                    "UAC"
+                },
+                if is_admin {
+                    if cfg!(target_os = "linux") {
+                        "root"
+                    } else {
+                        "admin"
+                    }
+                } else {
+                    "standard"
+                }
             )],
             show_rollback_confirm: false,
             uac_banner_error: None,
@@ -442,7 +455,12 @@ impl UnlockerApp {
                     }
                 }
                 detector::NetMode::SmartDns => {
-                    if let Err(e) = uac::require_admin("SmartDNS / NRPT") {
+                    let perm_label = if cfg!(target_os = "linux") {
+                        "SmartDNS / systemd-resolved"
+                    } else {
+                        "SmartDNS / NRPT"
+                    };
+                    if let Err(e) = uac::require_admin(perm_label) {
                         return WorkerResult::ActionFailed {
                             title: t_dns,
                             error: format!("{:#}", e),
@@ -1057,7 +1075,11 @@ impl UnlockerApp {
                         if let Some(d) = self.active_dns.take() {
                             d.stop();
                         }
-                        self.push_log("SmartDNS forwarder stopped and NRPT rules removed.");
+                        self.push_log(if cfg!(target_os = "linux") {
+                            "SmartDNS forwarder stopped and systemd-resolved drop-in removed."
+                        } else {
+                            "SmartDNS forwarder stopped and NRPT rules removed."
+                        });
                     }
                 }
             });

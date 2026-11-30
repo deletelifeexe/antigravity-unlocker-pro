@@ -57,34 +57,37 @@ pub struct CacheEntry {
 
 /// Find all removable cache entries under the Antigravity data directory.
 pub fn find_cache_entries() -> Result<Vec<CacheEntry>> {
-    let base = antigravity_data_dir()?;
-    if !base.is_dir() {
-        return Ok(Vec::new());
-    }
-
+    let bases = antigravity_data_dirs()?;
     let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
 
-    for &name in SAFE_CACHE_DIRS {
-        let p = base.join(name);
-        if p.is_dir() {
-            let size = dir_size(&p);
-            entries.push(CacheEntry {
-                path: p,
-                is_dir: true,
-                size_bytes: size,
-            });
+    for base in bases {
+        if !base.is_dir() {
+            continue;
         }
-    }
 
-    for &name in SAFE_CACHE_FILES {
-        let p = base.join(name);
-        if p.is_file() {
-            let size = p.metadata().map(|m| m.len()).unwrap_or(0);
-            entries.push(CacheEntry {
-                path: p,
-                is_dir: false,
-                size_bytes: size,
-            });
+        for &name in SAFE_CACHE_DIRS {
+            let p = base.join(name);
+            if p.is_dir() && seen.insert(p.clone()) {
+                let size = dir_size(&p);
+                entries.push(CacheEntry {
+                    path: p,
+                    is_dir: true,
+                    size_bytes: size,
+                });
+            }
+        }
+
+        for &name in SAFE_CACHE_FILES {
+            let p = base.join(name);
+            if p.is_file() && seen.insert(p.clone()) {
+                let size = p.metadata().map(|m| m.len()).unwrap_or(0);
+                entries.push(CacheEntry {
+                    path: p,
+                    is_dir: false,
+                    size_bytes: size,
+                });
+            }
         }
     }
 
@@ -114,9 +117,43 @@ pub fn clear_cache() -> Result<u64> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn antigravity_data_dir() -> Result<PathBuf> {
-    let appdata = std::env::var("APPDATA").context("APPDATA environment variable not set")?;
-    Ok(PathBuf::from(appdata).join("Antigravity"))
+fn antigravity_data_dirs() -> Result<Vec<PathBuf>> {
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = std::env::var("APPDATA").context("APPDATA environment variable not set")?;
+        Ok(vec![PathBuf::from(appdata).join("Antigravity")])
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut dirs = Vec::new();
+        let home = std::env::var("HOME").ok().filter(|h| !h.trim().is_empty());
+
+        let config_root = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| PathBuf::from(h).join(".config")));
+
+        let cache_root = std::env::var("XDG_CACHE_HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| PathBuf::from(h).join(".cache")));
+
+        if let Some(cfg) = config_root {
+            dirs.push(cfg.join("Antigravity"));
+            dirs.push(cfg.join("antigravity"));
+        }
+        if let Some(cache) = cache_root {
+            dirs.push(cache.join("Antigravity"));
+            dirs.push(cache.join("antigravity"));
+        }
+        if dirs.is_empty() {
+            anyhow::bail!("HOME / XDG_CONFIG_HOME environment variable not set");
+        }
+        Ok(dirs)
+    }
 }
 
 fn dir_size(path: &Path) -> u64 {

@@ -1,11 +1,10 @@
 use anyhow::{bail, Context, Result};
-use windows_sys::Win32::System::Registry::*;
 
 // ---------------------------------------------------------------------------
 // Public constants
 // ---------------------------------------------------------------------------
 
-/// The four Antigravity API domains that need NRPT rules.
+/// The four Antigravity API domains that need DNS policy rules.
 pub const ANTIGRAVITY_DOMAINS: &[&str] = &[
     "daily-cloudcode-pa.googleapis.com",
     "cloudcode-pa.googleapis.com",
@@ -13,15 +12,15 @@ pub const ANTIGRAVITY_DOMAINS: &[&str] = &[
     "generativelanguage.googleapis.com",
 ];
 
-/// Registry path for NRPT DnsPolicyConfig rules.
-const NRPT_REG_PATH: &str =
-    r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
-
-/// Prefix we use for our own NRPT rule names.
+/// Prefix we use for our own DNS policy rule names.
 const OUR_RULE_PREFIX: &str = "AUP_";
 
-/// Our canonical rule name.
+/// Our canonical rule name (Windows NRPT) and drop-in file name (Linux systemd-resolved).
 const OUR_RULE_NAME: &str = "AUP_Antigravity";
+#[allow(dead_code)]
+const OUR_RESOLVED_DROPIN: &str = "99-antigravity-unlocker.conf";
+#[allow(dead_code)]
+const RESOLVED_CONF_DIR: &str = "/etc/systemd/resolved.conf.d";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -37,167 +36,538 @@ pub struct NrptRule {
 }
 
 // ---------------------------------------------------------------------------
-// Wide-string helpers
+// Platform DNS policy backends (Windows NRPT registry vs Linux systemd-resolved)
 // ---------------------------------------------------------------------------
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+/// Generate `systemd-resolved` drop-in content for routing the 4 target domains
+/// through `dns_server`.
+#[allow(dead_code)]
+pub fn build_resolved_dropin(dns_server: &str) -> String {
+    let domains: Vec<String> = ANTIGRAVITY_DOMAINS
+        .iter()
+        .map(|d| format!("~{}", d))
+        .collect();
+    format!(
+        "# Managed by Antigravity Unlocker Pro — removed automatically on stop/rollback\n\
+         [Resolve]\n\
+         DNS={}\n\
+         Domains={}\n",
+        dns_server.trim(),
+        domains.join(" ")
+    )
 }
 
-fn to_multi_wide_null(strings: &[&str]) -> Vec<u16> {
-    let mut v = Vec::new();
-    for s in strings {
-        v.extend(s.encode_utf16());
-        v.push(0);
-    }
-    v.push(0); // double-null terminator
-    v
-}
+/// Parse a `systemd-resolved` `.conf` drop-in file into an `NrptRule`.
+#[allow(dead_code)]
+pub fn parse_resolved_dropin(file_name: &str, content: &str) -> Option<NrptRule> {
+    let mut in_resolve = false;
+    let mut saw_section = false;
+    let mut dns_servers = Vec::new();
+    let mut namespaces = Vec::new();
 
-fn from_wide_buf(buf: &[u16]) -> String {
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..len])
-}
-
-fn from_multi_wide_buf(buf: &[u16]) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut start = 0;
-    for (i, &c) in buf.iter().enumerate() {
-        if c == 0 {
-            if i == start {
-                break; // double-null
+    for raw in content.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            saw_section = true;
+            in_resolve = line.eq_ignore_ascii_case("[Resolve]");
+            continue;
+        }
+        if saw_section && !in_resolve {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("DNS") {
+                for token in val.split_whitespace() {
+                    if !token.is_empty() {
+                        dns_servers.push(token.to_string());
+                    }
+                }
+            } else if key.eq_ignore_ascii_case("Domains") {
+                for token in val.split_whitespace() {
+                    let clean = token.trim_start_matches('~');
+                    if !clean.is_empty() {
+                        namespaces.push(clean.to_string());
+                    }
+                }
             }
-            result.push(String::from_utf16_lossy(&buf[start..i]));
-            start = i + 1;
         }
     }
-    result
-}
 
-// ---------------------------------------------------------------------------
-// Read NRPT rules from registry
-// ---------------------------------------------------------------------------
-
-/// Read all NRPT DnsPolicyConfig rules from the registry.
-pub fn read_nrpt_rules() -> Result<Vec<NrptRule>> {
-    let wide_path = to_wide_null(NRPT_REG_PATH);
-    let mut hkey: HKEY = std::ptr::null_mut();
-
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            wide_path.as_ptr(),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-    };
-    if status != 0 {
-        // Key doesn't exist → no NRPT rules configured.
-        return Ok(Vec::new());
+    if dns_servers.is_empty() && namespaces.is_empty() {
+        return None;
     }
 
-    let mut rules = Vec::new();
-    let mut index: u32 = 0;
-    let mut name_buf = [0u16; 256];
+    let is_ours = file_name == OUR_RESOLVED_DROPIN
+        || file_name.starts_with(OUR_RULE_PREFIX)
+        || file_name.starts_with("aup-");
 
-    loop {
-        let mut name_len = name_buf.len() as u32;
-        let res = unsafe {
-            RegEnumKeyExW(
-                hkey,
-                index,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if res != 0 {
-            break;
-        }
-        let key_name = from_wide_buf(&name_buf[..name_len as usize]);
-
-        if let Ok(rule) = read_single_rule(hkey, &key_name) {
-            rules.push(rule);
-        }
-
-        index += 1;
-    }
-
-    unsafe { RegCloseKey(hkey) };
-    Ok(rules)
-}
-
-/// Read a single NRPT rule subkey.
-fn read_single_rule(parent: HKEY, key_name: &str) -> Result<NrptRule> {
-    let wide_name = to_wide_null(key_name);
-    let mut hkey: HKEY = std::ptr::null_mut();
-
-    let status = unsafe { RegOpenKeyExW(parent, wide_name.as_ptr(), 0, KEY_READ, &mut hkey) };
-    if status != 0 {
-        bail!("Cannot open NRPT subkey: {}", key_name);
-    }
-
-    let namespaces = read_reg_multi_sz(hkey, "Name").unwrap_or_default();
-    let dns_servers = read_reg_sz(hkey, "GenericDNSServers").unwrap_or_default();
-
-    unsafe { RegCloseKey(hkey) };
-
-    Ok(NrptRule {
-        is_ours: key_name.starts_with(OUR_RULE_PREFIX),
-        key_name: key_name.to_string(),
+    Some(NrptRule {
+        key_name: file_name.to_string(),
         namespaces,
-        dns_servers,
+        dns_servers: dns_servers.join(" "),
+        is_ours,
     })
 }
 
-fn read_reg_sz(hkey: HKEY, value_name: &str) -> Result<String> {
-    let wide_name = to_wide_null(value_name);
-    let mut buf = [0u16; 1024];
-    let mut size = (buf.len() * 2) as u32;
-    let mut reg_type: u32 = 0;
-
-    let status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            wide_name.as_ptr(),
-            std::ptr::null(),
-            &mut reg_type,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-        )
-    };
-    if status != 0 {
-        bail!("RegQueryValueExW failed for '{}'", value_name);
-    }
-    let count = (size as usize) / 2;
-    Ok(from_wide_buf(&buf[..count]))
+/// Read all DNS policy rules for the current OS (NRPT registry on Windows,
+/// `/etc/systemd/resolved.conf.d/*.conf` on Linux).
+pub fn read_nrpt_rules() -> Result<Vec<NrptRule>> {
+    imp::read_nrpt_rules()
 }
 
-fn read_reg_multi_sz(hkey: HKEY, value_name: &str) -> Result<Vec<String>> {
-    let wide_name = to_wide_null(value_name);
-    let mut buf = [0u16; 4096];
-    let mut size = (buf.len() * 2) as u32;
-    let mut reg_type: u32 = 0;
+/// Create the policy rule redirecting Antigravity domains to `dns_server`.
+pub fn create_our_rule(dns_server: &str) -> Result<()> {
+    imp::create_our_rule(dns_server)
+}
 
-    let status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            wide_name.as_ptr(),
-            std::ptr::null(),
-            &mut reg_type,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-        )
-    };
-    if status != 0 {
-        bail!("RegQueryValueExW failed for '{}'", value_name);
+/// Delete all policy rules we created.
+pub fn delete_our_rules() -> Result<()> {
+    imp::delete_our_rules()
+}
+
+/// Delete a specific policy rule / drop-in by key name or file name.
+pub fn delete_rule_key(key_name: &str) -> Result<()> {
+    imp::delete_rule_key(key_name)
+}
+
+/// Flush the OS DNS cache (`ipconfig /flushdns` on Windows, `resolvectl flush-caches` on Linux).
+pub fn flush_dns() -> Result<()> {
+    imp::flush_dns()
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::*;
+    use windows_sys::Win32::System::Registry::*;
+
+    const NRPT_REG_PATH: &str =
+        r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
-    let count = (size as usize) / 2;
-    Ok(from_multi_wide_buf(&buf[..count]))
+
+    fn to_multi_wide_null(strings: &[&str]) -> Vec<u16> {
+        let mut v = Vec::new();
+        for s in strings {
+            v.extend(s.encode_utf16());
+            v.push(0);
+        }
+        v.push(0);
+        v
+    }
+
+    fn from_wide_buf(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    fn from_multi_wide_buf(buf: &[u16]) -> Vec<String> {
+        let mut result = Vec::new();
+        let mut start = 0;
+        for (i, &c) in buf.iter().enumerate() {
+            if c == 0 {
+                if i == start {
+                    break;
+                }
+                result.push(String::from_utf16_lossy(&buf[start..i]));
+                start = i + 1;
+            }
+        }
+        result
+    }
+
+    pub fn read_nrpt_rules() -> Result<Vec<NrptRule>> {
+        let wide_path = to_wide_null(NRPT_REG_PATH);
+        let mut hkey: HKEY = std::ptr::null_mut();
+
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                wide_path.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if status != 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut rules = Vec::new();
+        let mut index: u32 = 0;
+        let mut name_buf = [0u16; 256];
+
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let res = unsafe {
+                RegEnumKeyExW(
+                    hkey,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if res != 0 {
+                break;
+            }
+            let key_name = from_wide_buf(&name_buf[..name_len as usize]);
+
+            if let Ok(rule) = read_single_rule(hkey, &key_name) {
+                rules.push(rule);
+            }
+
+            index += 1;
+        }
+
+        unsafe { RegCloseKey(hkey) };
+        Ok(rules)
+    }
+
+    fn read_single_rule(parent: HKEY, key_name: &str) -> Result<NrptRule> {
+        let wide_name = to_wide_null(key_name);
+        let mut hkey: HKEY = std::ptr::null_mut();
+
+        let status = unsafe { RegOpenKeyExW(parent, wide_name.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if status != 0 {
+            bail!("Cannot open NRPT subkey: {}", key_name);
+        }
+
+        let namespaces = read_reg_multi_sz(hkey, "Name").unwrap_or_default();
+        let dns_servers = read_reg_sz(hkey, "GenericDNSServers").unwrap_or_default();
+
+        unsafe { RegCloseKey(hkey) };
+
+        Ok(NrptRule {
+            is_ours: key_name.starts_with(OUR_RULE_PREFIX),
+            key_name: key_name.to_string(),
+            namespaces,
+            dns_servers,
+        })
+    }
+
+    fn read_reg_sz(hkey: HKEY, value_name: &str) -> Result<String> {
+        let wide_name = to_wide_null(value_name);
+        let mut buf = [0u16; 1024];
+        let mut size = (buf.len() * 2) as u32;
+        let mut reg_type: u32 = 0;
+
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if status != 0 {
+            bail!("RegQueryValueExW failed for '{}'", value_name);
+        }
+        let count = (size as usize) / 2;
+        Ok(from_wide_buf(&buf[..count]))
+    }
+
+    fn read_reg_multi_sz(hkey: HKEY, value_name: &str) -> Result<Vec<String>> {
+        let wide_name = to_wide_null(value_name);
+        let mut buf = [0u16; 4096];
+        let mut size = (buf.len() * 2) as u32;
+        let mut reg_type: u32 = 0;
+
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if status != 0 {
+            bail!("RegQueryValueExW failed for '{}'", value_name);
+        }
+        let count = (size as usize) / 2;
+        Ok(from_multi_wide_buf(&buf[..count]))
+    }
+
+    pub fn create_our_rule(dns_server: &str) -> Result<()> {
+        let _ = delete_our_rules();
+
+        let base_path = format!("{}\\{}", NRPT_REG_PATH, OUR_RULE_NAME);
+        let wide_path = to_wide_null(&base_path);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let mut disposition: u32 = 0;
+
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE,
+                wide_path.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                &mut disposition,
+            )
+        };
+        if status != 0 {
+            bail!(
+                "Cannot create NRPT registry key (error {}). Are you running as admin?",
+                status
+            );
+        }
+
+        let dotted: Vec<String> = ANTIGRAVITY_DOMAINS
+            .iter()
+            .map(|d| format!(".{}", d))
+            .collect();
+        let dotted_refs: Vec<&str> = dotted.iter().map(|s| s.as_str()).collect();
+        let multi_sz = to_multi_wide_null(&dotted_refs);
+        write_reg_value(hkey, "Name", REG_MULTI_SZ, &multi_sz)?;
+
+        let servers_wide = to_wide_null(dns_server);
+        write_reg_value(hkey, "GenericDNSServers", REG_SZ, &servers_wide)?;
+        write_reg_dword(hkey, "ConfigOptions", 0x08)?;
+        write_reg_dword(hkey, "Version", 2)?;
+
+        unsafe { RegCloseKey(hkey) };
+        Ok(())
+    }
+
+    pub fn delete_our_rules() -> Result<()> {
+        let rules = read_nrpt_rules().unwrap_or_default();
+        for rule in &rules {
+            if rule.is_ours {
+                delete_rule_key(&rule.key_name)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delete_rule_key(key_name: &str) -> Result<()> {
+        let full_path = format!("{}\\{}", NRPT_REG_PATH, key_name);
+        let wide = to_wide_null(&full_path);
+        let status = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, wide.as_ptr()) };
+        if status != 0 && status != 2 {
+            bail!("Cannot delete NRPT key '{}' (error {})", key_name, status);
+        }
+        Ok(())
+    }
+
+    fn write_reg_value(hkey: HKEY, name: &str, reg_type: u32, wide_data: &[u16]) -> Result<()> {
+        let wide_name = to_wide_null(name);
+        let status = unsafe {
+            RegSetValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                0,
+                reg_type,
+                wide_data.as_ptr().cast(),
+                (wide_data.len() * 2) as u32,
+            )
+        };
+        if status != 0 {
+            bail!("RegSetValueExW failed for '{}' (error {})", name, status);
+        }
+        Ok(())
+    }
+
+    fn write_reg_dword(hkey: HKEY, name: &str, value: u32) -> Result<()> {
+        let wide_name = to_wide_null(name);
+        let status = unsafe {
+            RegSetValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                0,
+                REG_DWORD,
+                (&value as *const u32).cast(),
+                4,
+            )
+        };
+        if status != 0 {
+            bail!(
+                "RegSetValueExW (DWORD) failed for '{}' (error {})",
+                name,
+                status
+            );
+        }
+        Ok(())
+    }
+
+    pub fn flush_dns() -> Result<()> {
+        let output = std::process::Command::new("ipconfig")
+            .arg("/flushdns")
+            .output()
+            .context("Failed to run ipconfig /flushdns")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("ipconfig /flushdns failed: {}", stderr.trim());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_wide_helpers() {
+        let wide = to_wide_null("hello");
+        assert_eq!(from_wide_buf(&wide), "hello");
+        let multi = to_multi_wide_null(&["a.com", "b.com"]);
+        let parsed = from_multi_wide_buf(&multi);
+        assert_eq!(parsed, vec!["a.com", "b.com"]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::*;
+    use std::path::Path;
+
+    fn reload_resolved() {
+        let _ = std::process::Command::new("systemctl")
+            .args(["reload-or-restart", "systemd-resolved"])
+            .output();
+    }
+
+    pub fn read_nrpt_rules() -> Result<Vec<NrptRule>> {
+        let mut rules = Vec::new();
+        for dir_path in [RESOLVED_CONF_DIR, "/run/systemd/resolved.conf.d"] {
+            let dir = Path::new(dir_path);
+            if !dir.is_dir() {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("conf") {
+                    continue;
+                }
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Ok(content) = std::fs::read_to_string(&path) {
+                    if let Some(rule) = parse_resolved_dropin(file_name, &content) {
+                        rules.push(rule);
+                    }
+                }
+            }
+        }
+        Ok(rules)
+    }
+
+    pub fn create_our_rule(dns_server: &str) -> Result<()> {
+        let dir = Path::new(RESOLVED_CONF_DIR);
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("Cannot create {} (root/sudo required)", dir.display()))?;
+        let dropin_path = dir.join(OUR_RESOLVED_DROPIN);
+        let content = build_resolved_dropin(dns_server);
+        std::fs::write(&dropin_path, content).with_context(|| {
+            format!(
+                "Cannot write systemd-resolved drop-in {} (root/sudo required)",
+                dropin_path.display()
+            )
+        })?;
+        reload_resolved();
+        let _ = flush_dns();
+        Ok(())
+    }
+
+    pub fn delete_our_rules() -> Result<()> {
+        let dir = Path::new(RESOLVED_CONF_DIR);
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        let mut removed = false;
+        let target = dir.join(OUR_RESOLVED_DROPIN);
+        if target.exists() {
+            std::fs::remove_file(&target)
+                .with_context(|| format!("Cannot remove {}", target.display()))?;
+            removed = true;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if (name.starts_with(OUR_RULE_PREFIX) || name.starts_with("aup-"))
+                    && name.ends_with(".conf")
+                {
+                    if std::fs::remove_file(entry.path()).is_ok() {
+                        removed = true;
+                    }
+                }
+            }
+        }
+        if removed {
+            reload_resolved();
+            let _ = flush_dns();
+        }
+        Ok(())
+    }
+
+    pub fn delete_rule_key(key_name: &str) -> Result<()> {
+        if key_name.contains('/') || key_name.contains('\\') || key_name.contains("..") {
+            bail!("Invalid systemd-resolved drop-in name: {}", key_name);
+        }
+        let path = Path::new(RESOLVED_CONF_DIR).join(key_name);
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("Cannot remove drop-in {}", path.display()))?;
+            reload_resolved();
+            let _ = flush_dns();
+        }
+        Ok(())
+    }
+
+    pub fn flush_dns() -> Result<()> {
+        if let Ok(out) = std::process::Command::new("resolvectl")
+            .arg("flush-caches")
+            .output()
+        {
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+        if let Ok(out) = std::process::Command::new("systemd-resolve")
+            .arg("--flush-caches")
+            .output()
+        {
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+mod imp {
+    use super::*;
+    pub fn read_nrpt_rules() -> Result<Vec<NrptRule>> {
+        Ok(Vec::new())
+    }
+    pub fn create_our_rule(_dns_server: &str) -> Result<()> {
+        Ok(())
+    }
+    pub fn delete_our_rules() -> Result<()> {
+        Ok(())
+    }
+    pub fn delete_rule_key(_key_name: &str) -> Result<()> {
+        Ok(())
+    }
+    pub fn flush_dns() -> Result<()> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -355,144 +725,6 @@ pub fn is_dns_server_reachable(server_ip: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Write / delete NRPT rules
-// ---------------------------------------------------------------------------
-
-/// Create the NRPT rule that redirects Antigravity domains to `dns_server`.
-pub fn create_our_rule(dns_server: &str) -> Result<()> {
-    // Delete any existing rule first to avoid duplicates.
-    let _ = delete_our_rules();
-
-    let base_path = format!("{}\\{}", NRPT_REG_PATH, OUR_RULE_NAME);
-    let wide_path = to_wide_null(&base_path);
-    let mut hkey: HKEY = std::ptr::null_mut();
-    let mut disposition: u32 = 0;
-
-    let status = unsafe {
-        RegCreateKeyExW(
-            HKEY_LOCAL_MACHINE,
-            wide_path.as_ptr(),
-            0,
-            std::ptr::null(),
-            0, // REG_OPTION_NON_VOLATILE
-            KEY_WRITE,
-            std::ptr::null(),
-            &mut hkey,
-            &mut disposition,
-        )
-    };
-    if status != 0 {
-        bail!(
-            "Cannot create NRPT registry key (error {}). Are you running as admin?",
-            status
-        );
-    }
-
-    // Name (REG_MULTI_SZ) — the domain names, each prefixed with "."
-    let dotted: Vec<String> = ANTIGRAVITY_DOMAINS
-        .iter()
-        .map(|d| format!(".{}", d))
-        .collect();
-    let dotted_refs: Vec<&str> = dotted.iter().map(|s| s.as_str()).collect();
-    let multi_sz = to_multi_wide_null(&dotted_refs);
-    write_reg_value(hkey, "Name", REG_MULTI_SZ, &multi_sz)?;
-
-    // GenericDNSServers (REG_SZ)
-    let servers_wide = to_wide_null(dns_server);
-    write_reg_value(hkey, "GenericDNSServers", REG_SZ, &servers_wide)?;
-
-    // ConfigOptions (REG_DWORD) = 0x08 (use GenericDNSServers)
-    write_reg_dword(hkey, "ConfigOptions", 0x08)?;
-
-    // Version (REG_DWORD) = 2
-    write_reg_dword(hkey, "Version", 2)?;
-
-    unsafe { RegCloseKey(hkey) };
-    Ok(())
-}
-
-/// Delete all NRPT rules we created (prefix AUP_).
-pub fn delete_our_rules() -> Result<()> {
-    let rules = read_nrpt_rules().unwrap_or_default();
-    for rule in &rules {
-        if rule.is_ours {
-            delete_rule_key(&rule.key_name)?;
-        }
-    }
-    Ok(())
-}
-
-/// Delete a specific NRPT rule by its subkey name.
-pub fn delete_rule_key(key_name: &str) -> Result<()> {
-    let full_path = format!("{}\\{}", NRPT_REG_PATH, key_name);
-    let wide = to_wide_null(&full_path);
-    let status = unsafe { RegDeleteKeyW(HKEY_LOCAL_MACHINE, wide.as_ptr()) };
-    if status != 0 && status != 2
-    /* ERROR_FILE_NOT_FOUND */
-    {
-        bail!("Cannot delete NRPT key '{}' (error {})", key_name, status);
-    }
-    Ok(())
-}
-
-fn write_reg_value(hkey: HKEY, name: &str, reg_type: u32, wide_data: &[u16]) -> Result<()> {
-    let wide_name = to_wide_null(name);
-    let status = unsafe {
-        RegSetValueExW(
-            hkey,
-            wide_name.as_ptr(),
-            0,
-            reg_type,
-            wide_data.as_ptr().cast(),
-            (wide_data.len() * 2) as u32,
-        )
-    };
-    if status != 0 {
-        bail!("RegSetValueExW failed for '{}' (error {})", name, status);
-    }
-    Ok(())
-}
-
-fn write_reg_dword(hkey: HKEY, name: &str, value: u32) -> Result<()> {
-    let wide_name = to_wide_null(name);
-    let status = unsafe {
-        RegSetValueExW(
-            hkey,
-            wide_name.as_ptr(),
-            0,
-            REG_DWORD,
-            (&value as *const u32).cast(),
-            4,
-        )
-    };
-    if status != 0 {
-        bail!(
-            "RegSetValueExW (DWORD) failed for '{}' (error {})",
-            name,
-            status
-        );
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// DNS cache flush
-// ---------------------------------------------------------------------------
-
-/// Run `ipconfig /flushdns`.
-pub fn flush_dns() -> Result<()> {
-    let output = std::process::Command::new("ipconfig")
-        .arg("/flushdns")
-        .output()
-        .context("Failed to run ipconfig /flushdns")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("ipconfig /flushdns failed: {}", stderr.trim());
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -567,14 +799,41 @@ mod tests {
         assert_eq!(stale[0].key_name, "Stale1");
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn test_wide_string_helpers() {
-        let wide = to_wide_null("hello");
-        assert_eq!(from_wide_buf(&wide), "hello");
+        imp::test_wide_helpers();
+    }
 
-        let multi = to_multi_wide_null(&["a.com", "b.com"]);
-        let parsed = from_multi_wide_buf(&multi);
-        assert_eq!(parsed, vec!["a.com", "b.com"]);
+    #[test]
+    fn test_resolved_dropin_build_and_parse() {
+        let dropin = build_resolved_dropin("127.0.0.1");
+        assert!(dropin.contains("[Resolve]"));
+        assert!(dropin.contains("DNS=127.0.0.1"));
+        assert!(dropin.contains("~daily-cloudcode-pa.googleapis.com"));
+        assert!(dropin.contains("~generativelanguage.googleapis.com"));
+
+        let parsed = parse_resolved_dropin(OUR_RESOLVED_DROPIN, &dropin).unwrap();
+        assert!(parsed.is_ours);
+        assert_eq!(parsed.dns_servers, "127.0.0.1");
+        assert_eq!(parsed.namespaces.len(), 4);
+        assert!(find_conflicting_rules(&[parsed]).is_empty());
+    }
+
+    #[test]
+    fn test_parse_conflicting_resolved_dropin() {
+        let third_party = "\
+[Resolve]
+DNS=127.0.0.53
+Domains=~googleapis.com ~cloudcode-pa.googleapis.com
+";
+        let rule = parse_resolved_dropin("50-ag-dns.conf", third_party).unwrap();
+        assert!(!rule.is_ours);
+        assert!(is_stale_loopback_rule(&rule));
+        let rules = [rule];
+        let conflicts = find_conflicting_rules(&rules);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].key_name, "50-ag-dns.conf");
     }
 
     #[test]

@@ -41,10 +41,15 @@ pub fn full_rollback() -> Result<Vec<String>> {
         Err(e) => log.push(format!("Warning: binary rollback: {}", e)),
     }
 
-    // 3. Delete our NRPT rules.
+    // 3. Delete our DNS policy rules (NRPT on Windows, systemd-resolved drop-in on Linux).
+    let policy_label = if cfg!(target_os = "linux") {
+        "systemd-resolved"
+    } else {
+        "NRPT"
+    };
     match nrpt::delete_our_rules() {
-        Ok(()) => log.push("Deleted NRPT rules".into()),
-        Err(e) => log.push(format!("Warning: NRPT cleanup: {}", e)),
+        Ok(()) => log.push(format!("Deleted {} rules", policy_label)),
+        Err(e) => log.push(format!("Warning: {} cleanup: {}", policy_label, e)),
     }
 
     // 4. Remove managed block from hosts.
@@ -53,11 +58,16 @@ pub fn full_rollback() -> Result<Vec<String>> {
         Err(e) => log.push(format!("Warning: hosts cleanup: {}", e)),
     }
 
-    // 5. Stop and remove scheduled task.
+    // 5. Stop and remove scheduled task / systemd service.
+    let task_label = if cfg!(target_os = "linux") {
+        "systemd service"
+    } else {
+        "scheduled task"
+    };
     let _ = service::stop_task();
     match service::remove_scheduled_task() {
-        Ok(()) => log.push("Removed scheduled task".into()),
-        Err(e) => log.push(format!("Warning: task removal: {}", e)),
+        Ok(()) => log.push(format!("Removed {}", task_label)),
+        Err(e) => log.push(format!("Warning: {} removal: {}", task_label, e)),
     }
 
     // 6. Remove AG_LS_PROXY from User and Machine scopes (+ NO_PROXY if set).

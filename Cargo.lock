@@ -120,6 +120,7 @@ dependencies = [
  "anyhow",
  "clap",
  "eframe",
+ "libc",
  "memchr",
  "serde",
  "serde_json",

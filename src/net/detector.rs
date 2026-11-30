@@ -175,6 +175,7 @@ pub fn classify_vpn_name(name: &str) -> Option<TunKind> {
 }
 
 /// Parse `netsh interface show interface` output to extract connected VPN/TUN virtual adapters.
+#[allow(dead_code)]
 pub fn parse_connected_vpn_interfaces(output: &str) -> Vec<TunAdapter> {
     let mut adapters = Vec::new();
     for line in output.lines() {
@@ -207,7 +208,61 @@ pub fn parse_connected_vpn_interfaces(output: &str) -> Vec<TunAdapter> {
     adapters
 }
 
-/// Detect TUN/VPN adapters by scanning running VPN processes and connected Windows interfaces.
+/// Classify a Linux network interface name (`tun0`, `utun0`, `mihomo`, `Meta`, `wg0`, etc.).
+#[allow(dead_code)]
+pub fn classify_linux_tun_iface(iface: &str) -> Option<TunKind> {
+    if let Some(kind) = classify_vpn_name(iface) {
+        return Some(kind);
+    }
+    let lower = iface.trim().to_ascii_lowercase();
+    if lower == "meta" || lower.contains("mihomo") {
+        return Some(TunKind::Mihomo);
+    }
+    if lower.starts_with("singbox") {
+        return Some(TunKind::SingBox);
+    }
+    if lower.starts_with("wg")
+        && lower[2..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Some(TunKind::WireGuard);
+    }
+    if lower.starts_with("amn") {
+        return Some(TunKind::AmneziaVpn);
+    }
+    if lower.starts_with("tun") || lower.starts_with("utun") {
+        return Some(TunKind::Wintun);
+    }
+    None
+}
+
+/// Parse `ip route show` output on Linux to extract active VPN/TUN interfaces.
+#[allow(dead_code)]
+pub fn parse_linux_ip_route_vpns(output: &str) -> Vec<TunAdapter> {
+    let mut adapters = Vec::new();
+    let mut seen = Vec::new();
+    for line in output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            if pair[0] == "dev" {
+                let iface = pair[1];
+                if let Some(kind) = classify_linux_tun_iface(iface) {
+                    if !seen.iter().any(|s| s == iface) {
+                        seen.push(iface.to_string());
+                        adapters.push(TunAdapter {
+                            name: iface.to_string(),
+                            kind,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    adapters
+}
+
+/// Detect TUN/VPN adapters by scanning running VPN processes and active OS virtual interfaces.
 pub fn detect_tun_adapters() -> Vec<TunAdapter> {
     let mut adapters = Vec::new();
     let mut seen_kinds = Vec::new();
@@ -221,6 +276,7 @@ pub fn detect_tun_adapters() -> Vec<TunAdapter> {
         }
     }
 
+    #[cfg(target_os = "windows")]
     if let Ok(out) = std::process::Command::new("netsh")
         .args(["interface", "show", "interface"])
         .output()
@@ -231,6 +287,46 @@ pub fn detect_tun_adapters() -> Vec<TunAdapter> {
                 if !seen_kinds.contains(&a.kind) {
                     seen_kinds.push(a.kind);
                     adapters.push(a);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+            for entry in entries.flatten() {
+                let iface = entry.file_name().to_string_lossy().into_owned();
+                if iface == "lo" {
+                    continue;
+                }
+                let operstate = std::fs::read_to_string(entry.path().join("operstate"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                if operstate != "up" && operstate != "unknown" {
+                    continue;
+                }
+                if let Some(kind) = classify_linux_tun_iface(&iface) {
+                    if !seen_kinds.contains(&kind) {
+                        seen_kinds.push(kind);
+                        adapters.push(TunAdapter { name: iface, kind });
+                    }
+                }
+            }
+        }
+
+        if let Ok(out) = std::process::Command::new("ip")
+            .args(["route", "show"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for a in parse_linux_ip_route_vpns(&text) {
+                    if !seen_kinds.contains(&a.kind) {
+                        seen_kinds.push(a.kind);
+                        adapters.push(a);
+                    }
                 }
             }
         }
@@ -289,7 +385,8 @@ pub fn is_fakeip(ip: Ipv4Addr) -> bool {
     octets[0] == 198 && octets[1] == 18
 }
 
-/// Check Tcpip adapter registry keys for `198.18.0.2` DNS server.
+/// Check adapter DNS settings for `198.18.0.2` (FakeIP).
+#[cfg(target_os = "windows")]
 fn has_fakeip_dns_configured() -> bool {
     use windows_sys::Win32::System::Registry::*;
 
@@ -356,6 +453,30 @@ fn has_fakeip_dns_configured() -> bool {
     found
 }
 
+#[cfg(target_os = "linux")]
+fn has_fakeip_dns_configured() -> bool {
+    if let Ok(resolv) = std::fs::read_to_string("/etc/resolv.conf") {
+        if resolv.contains("198.18.0.2") {
+            return true;
+        }
+    }
+    if let Ok(out) = std::process::Command::new("resolvectl").arg("dns").output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.contains("198.18.0.2") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn has_fakeip_dns_configured() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
 fn read_reg_string(hkey: windows_sys::Win32::System::Registry::HKEY, name: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::*;
 
@@ -551,156 +672,362 @@ pub fn select_auto_mode(status: &NetStatus) -> NetMode {
 }
 
 // ---------------------------------------------------------------------------
-// Environment variable helpers (User + Machine scopes + WM_SETTINGCHANGE)
+// Environment variable helpers (Windows Registry vs Linux environment.d)
 // ---------------------------------------------------------------------------
 
-const USER_ENV_REG: &str = "Environment";
-const MACHINE_ENV_REG: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+/// Parse a `KEY=VALUE` line-based env file (such as `environment.d/*.conf` or `/etc/environment`).
+#[allow(dead_code)]
+pub fn parse_env_file_var(content: &str, name: &str) -> Option<String> {
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == name {
+                let unquoted = v.trim().trim_matches('"').trim_matches('\'').trim();
+                if !unquoted.is_empty() {
+                    return Some(unquoted.to_string());
+                }
+            }
+        }
+    }
+    None
+}
 
-/// Broadcast `WM_SETTINGCHANGE` ("Environment") so Windows Explorer and newly
-/// launched applications pick up updated environment variables immediately.
+/// Upsert `KEY=VALUE` into `environment.d` content.
+#[allow(dead_code)]
+pub fn upsert_env_file_var(content: &str, name: &str, value: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        let is_match = trimmed
+            .strip_prefix("export ")
+            .unwrap_or(trimmed)
+            .split_once('=')
+            .is_some_and(|(k, _)| k.trim() == name);
+        if is_match {
+            if !replaced {
+                lines.push(format!("{}={}", name, value));
+                replaced = true;
+            }
+        } else if !raw.is_empty() {
+            lines.push(raw.to_string());
+        }
+    }
+    if !replaced {
+        lines.push(format!("{}={}", name, value));
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Remove `KEY=...` entries from `environment.d` or `/etc/environment` content.
+#[allow(dead_code)]
+pub fn remove_env_file_var(content: &str, name: &str) -> (String, bool) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut removed = false;
+    for raw in content.lines() {
+        let trimmed = raw.trim();
+        let is_match = !trimmed.starts_with('#')
+            && trimmed
+                .strip_prefix("export ")
+                .unwrap_or(trimmed)
+                .split_once('=')
+                .is_some_and(|(k, _)| k.trim() == name);
+        if is_match {
+            removed = true;
+        } else {
+            lines.push(raw.to_string());
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    (out, removed)
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_env_conf_path() -> std::path::PathBuf {
+    let cfg = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+                .join(".config")
+        });
+    cfg.join("environment.d").join("antigravity-unlocker.conf")
+}
+
+/// Notify the desktop session of updated environment variables (`WM_SETTINGCHANGE` on Windows,
+/// `systemctl --user import-environment` on Linux).
+#[allow(dead_code)]
 pub fn broadcast_env_change() {
-    use windows_sys::Win32::Foundation::LPARAM;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
-    };
-
-    let wide_env: Vec<u16> = "Environment\0".encode_utf16().collect();
-    let mut result: usize = 0;
-    unsafe {
-        SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            0,
-            wide_env.as_ptr() as LPARAM,
-            SMTO_ABORTIFHUNG,
-            1000,
-            &mut result,
-        );
-    }
+    env_imp::broadcast_env_change();
 }
 
-/// Read an environment variable directly from `HKCU\Environment`.
+/// Read a persistent user-level environment variable.
 pub fn read_user_env(name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
-    read_env_from_hive(HKEY_CURRENT_USER, USER_ENV_REG, name)
+    env_imp::read_user_env(name)
 }
 
-/// Read an environment variable directly from Machine environment registry.
+/// Read a persistent system/machine-level environment variable.
 pub fn read_machine_env(name: &str) -> Option<String> {
-    use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
-    read_env_from_hive(HKEY_LOCAL_MACHINE, MACHINE_ENV_REG, name)
+    env_imp::read_machine_env(name)
 }
 
-fn read_env_from_hive(
-    hive: windows_sys::Win32::System::Registry::HKEY,
-    subkey: &str,
-    name: &str,
-) -> Option<String> {
-    use windows_sys::Win32::System::Registry::*;
-
-    let wide_sub: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut hkey: HKEY = std::ptr::null_mut();
-    let st = unsafe { RegOpenKeyExW(hive, wide_sub.as_ptr(), 0, KEY_READ, &mut hkey) };
-    if st != 0 {
-        return None;
-    }
-    let val = read_reg_string(hkey, name);
-    unsafe { RegCloseKey(hkey) };
-    val.filter(|s| !s.trim().is_empty())
-}
-
-/// Set a user-level environment variable via `HKCU\Environment` and broadcast `WM_SETTINGCHANGE`.
+/// Set a persistent user-level environment variable and update current process env.
 pub fn set_user_env(name: &str, value: &str) -> Result<()> {
-    use windows_sys::Win32::System::Registry::*;
-
-    let wide_sub: Vec<u16> = USER_ENV_REG
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut hkey: HKEY = std::ptr::null_mut();
-    let st = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            wide_sub.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        )
-    };
-    if st != 0 {
-        anyhow::bail!("Cannot open HKCU\\Environment (error {})", st);
-    }
-
-    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    let wide_val: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-    let set_st = unsafe {
-        RegSetValueExW(
-            hkey,
-            wide_name.as_ptr(),
-            0,
-            REG_SZ,
-            wide_val.as_ptr().cast(),
-            (wide_val.len() * 2) as u32,
-        )
-    };
-    unsafe { RegCloseKey(hkey) };
-
-    if set_st != 0 {
-        anyhow::bail!("RegSetValueExW failed for '{}' (error {})", name, set_st);
-    }
-
-    std::env::set_var(name, value);
-    broadcast_env_change();
-    Ok(())
+    env_imp::set_user_env(name, value)
 }
 
-/// Remove a user-level environment variable from `HKCU\Environment` and broadcast `WM_SETTINGCHANGE`.
+/// Remove a persistent user-level environment variable and unset it in current process env.
 pub fn remove_user_env(name: &str) -> Result<bool> {
-    use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
-    let removed = delete_env_from_hive(HKEY_CURRENT_USER, USER_ENV_REG, name)?;
-    std::env::remove_var(name);
-    if removed {
-        broadcast_env_change();
-    }
-    Ok(removed)
+    env_imp::remove_user_env(name)
 }
 
-/// Remove a machine-level environment variable (requires admin) and broadcast `WM_SETTINGCHANGE`.
+/// Remove a persistent system/machine-level environment variable.
 pub fn remove_machine_env(name: &str) -> Result<bool> {
-    use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
-    let removed = delete_env_from_hive(HKEY_LOCAL_MACHINE, MACHINE_ENV_REG, name)?;
-    std::env::remove_var(name);
-    if removed {
-        broadcast_env_change();
-    }
-    Ok(removed)
+    env_imp::remove_machine_env(name)
 }
 
-fn delete_env_from_hive(
-    hive: windows_sys::Win32::System::Registry::HKEY,
-    subkey: &str,
-    name: &str,
-) -> Result<bool> {
+#[cfg(target_os = "windows")]
+mod env_imp {
+    use super::*;
     use windows_sys::Win32::System::Registry::*;
 
-    let wide_sub: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut hkey: HKEY = std::ptr::null_mut();
-    let st = unsafe { RegOpenKeyExW(hive, wide_sub.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
-    if st != 0 {
-        anyhow::bail!("Cannot open registry environment key (error {})", st);
+    const USER_ENV_REG: &str = "Environment";
+    const MACHINE_ENV_REG: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+
+    pub fn broadcast_env_change() {
+        use windows_sys::Win32::Foundation::LPARAM;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+        };
+
+        let wide_env: Vec<u16> = "Environment\0".encode_utf16().collect();
+        let mut result: usize = 0;
+        unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                wide_env.as_ptr() as LPARAM,
+                SMTO_ABORTIFHUNG,
+                1000,
+                &mut result,
+            );
+        }
     }
 
-    let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    let del_st = unsafe { RegDeleteValueW(hkey, wide_name.as_ptr()) };
-    unsafe { RegCloseKey(hkey) };
+    pub fn read_user_env(name: &str) -> Option<String> {
+        read_env_from_hive(HKEY_CURRENT_USER, USER_ENV_REG, name)
+    }
 
-    if del_st == 0 {
-        Ok(true)
-    } else if del_st == 2 {
-        Ok(false) // ERROR_FILE_NOT_FOUND — already absent
-    } else {
-        anyhow::bail!("Cannot delete env var '{}' (error {})", name, del_st);
+    pub fn read_machine_env(name: &str) -> Option<String> {
+        read_env_from_hive(HKEY_LOCAL_MACHINE, MACHINE_ENV_REG, name)
+    }
+
+    fn read_env_from_hive(hive: HKEY, subkey: &str, name: &str) -> Option<String> {
+        let wide_sub: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let st = unsafe { RegOpenKeyExW(hive, wide_sub.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if st != 0 {
+            return None;
+        }
+        let val = read_reg_string(hkey, name);
+        unsafe { RegCloseKey(hkey) };
+        val.filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn set_user_env(name: &str, value: &str) -> Result<()> {
+        let wide_sub: Vec<u16> = USER_ENV_REG
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let st = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                wide_sub.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if st != 0 {
+            anyhow::bail!("Cannot open HKCU\\Environment (error {})", st);
+        }
+
+        let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_val: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        let set_st = unsafe {
+            RegSetValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                0,
+                REG_SZ,
+                wide_val.as_ptr().cast(),
+                (wide_val.len() * 2) as u32,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+
+        if set_st != 0 {
+            anyhow::bail!("RegSetValueExW failed for '{}' (error {})", name, set_st);
+        }
+
+        std::env::set_var(name, value);
+        broadcast_env_change();
+        Ok(())
+    }
+
+    pub fn remove_user_env(name: &str) -> Result<bool> {
+        let removed = delete_env_from_hive(HKEY_CURRENT_USER, USER_ENV_REG, name)?;
+        std::env::remove_var(name);
+        if removed {
+            broadcast_env_change();
+        }
+        Ok(removed)
+    }
+
+    pub fn remove_machine_env(name: &str) -> Result<bool> {
+        let removed = delete_env_from_hive(HKEY_LOCAL_MACHINE, MACHINE_ENV_REG, name)?;
+        std::env::remove_var(name);
+        if removed {
+            broadcast_env_change();
+        }
+        Ok(removed)
+    }
+
+    fn delete_env_from_hive(hive: HKEY, subkey: &str, name: &str) -> Result<bool> {
+        let wide_sub: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let st = unsafe { RegOpenKeyExW(hive, wide_sub.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) };
+        if st != 0 {
+            anyhow::bail!("Cannot open registry environment key (error {})", st);
+        }
+
+        let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let del_st = unsafe { RegDeleteValueW(hkey, wide_name.as_ptr()) };
+        unsafe { RegCloseKey(hkey) };
+
+        if del_st == 0 {
+            Ok(true)
+        } else if del_st == 2 {
+            Ok(false)
+        } else {
+            anyhow::bail!("Cannot delete env var '{}' (error {})", name, del_st);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod env_imp {
+    use super::*;
+    use anyhow::Context;
+
+    pub fn broadcast_env_change() {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "import-environment", "AG_LS_PROXY", "NO_PROXY"])
+            .output();
+    }
+
+    pub fn read_user_env(name: &str) -> Option<String> {
+        let path = linux_env_conf_path();
+        let content = std::fs::read_to_string(path).ok()?;
+        parse_env_file_var(&content, name)
+    }
+
+    pub fn read_machine_env(name: &str) -> Option<String> {
+        let content = std::fs::read_to_string("/etc/environment").ok()?;
+        parse_env_file_var(&content, name)
+    }
+
+    pub fn set_user_env(name: &str, value: &str) -> Result<()> {
+        let path = linux_env_conf_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Cannot create {}", parent.display()))?;
+        }
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let updated = upsert_env_file_var(&existing, name, value);
+        std::fs::write(&path, updated)
+            .with_context(|| format!("Cannot write {}", path.display()))?;
+        std::env::set_var(name, value);
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "import-environment", name])
+            .output();
+        Ok(())
+    }
+
+    pub fn remove_user_env(name: &str) -> Result<bool> {
+        let path = linux_env_conf_path();
+        std::env::remove_var(name);
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "unset-environment", name])
+            .output();
+        if !path.exists() {
+            return Ok(false);
+        }
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let (updated, removed) = remove_env_file_var(&existing, name);
+        if removed {
+            if updated.trim().is_empty() {
+                let _ = std::fs::remove_file(&path);
+            } else {
+                std::fs::write(&path, updated)
+                    .with_context(|| format!("Cannot update {}", path.display()))?;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn remove_machine_env(name: &str) -> Result<bool> {
+        let path = std::path::Path::new("/etc/environment");
+        std::env::remove_var(name);
+        if !path.exists() {
+            return Ok(false);
+        }
+        let existing = std::fs::read_to_string(path).unwrap_or_default();
+        let (updated, removed) = remove_env_file_var(&existing, name);
+        if removed {
+            std::fs::write(path, updated).with_context(|| {
+                "Cannot update /etc/environment (root/sudo required)".to_string()
+            })?;
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+mod env_imp {
+    use super::*;
+    pub fn broadcast_env_change() {}
+    pub fn read_user_env(name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+    pub fn read_machine_env(_name: &str) -> Option<String> {
+        None
+    }
+    pub fn set_user_env(name: &str, value: &str) -> Result<()> {
+        std::env::set_var(name, value);
+        Ok(())
+    }
+    pub fn remove_user_env(name: &str) -> Result<bool> {
+        let had = std::env::var_os(name).is_some();
+        std::env::remove_var(name);
+        Ok(had)
+    }
+    pub fn remove_machine_env(_name: &str) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -913,5 +1240,58 @@ Enabled        Connected      Dedicated        WireGuard Tunnel
             Some(7897)
         );
         assert_eq!(extract_local_proxy_port("http://10.0.0.1:8080"), None);
+    }
+
+    #[test]
+    fn test_linux_tun_iface_and_ip_route_parsing() {
+        assert_eq!(classify_linux_tun_iface("tun0"), Some(TunKind::Wintun));
+        assert_eq!(classify_linux_tun_iface("utun2"), Some(TunKind::Wintun));
+        assert_eq!(classify_linux_tun_iface("Meta"), Some(TunKind::Mihomo));
+        assert_eq!(classify_linux_tun_iface("wg0"), Some(TunKind::WireGuard));
+        assert_eq!(classify_linux_tun_iface("amn0"), Some(TunKind::AmneziaVpn));
+        assert_eq!(
+            classify_linux_tun_iface("singbox_tun"),
+            Some(TunKind::SingBox)
+        );
+        assert_eq!(
+            classify_linux_tun_iface("nekoray-tun"),
+            Some(TunKind::NekoBox)
+        );
+        assert_eq!(classify_linux_tun_iface("enp3s0"), None);
+        assert_eq!(classify_linux_tun_iface("wlp2s0"), None);
+
+        let route_out = "\
+default via 192.168.1.1 dev wlp2s0 proto dhcp metric 600
+198.18.0.0/15 dev Meta scope link
+192.168.1.0/24 dev wlp2s0 proto kernel scope link src 192.168.1.50
+10.0.0.0/24 dev wg0 proto kernel scope link src 10.0.0.2
+";
+        let found = parse_linux_ip_route_vpns(route_out);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, "Meta");
+        assert_eq!(found[0].kind, TunKind::Mihomo);
+        assert_eq!(found[1].name, "wg0");
+        assert_eq!(found[1].kind, TunKind::WireGuard);
+    }
+
+    #[test]
+    fn test_env_file_helpers() {
+        let initial = "# comment\nFOO=bar\nAG_LS_PROXY=http://127.0.0.1:7897\n";
+        assert_eq!(
+            parse_env_file_var(initial, "AG_LS_PROXY").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        let updated = upsert_env_file_var(initial, "AG_LS_PROXY", "http://127.0.0.1:10808");
+        assert_eq!(
+            parse_env_file_var(&updated, "AG_LS_PROXY").as_deref(),
+            Some("http://127.0.0.1:10808")
+        );
+        let (removed_str, removed) = remove_env_file_var(&updated, "AG_LS_PROXY");
+        assert!(removed);
+        assert!(parse_env_file_var(&removed_str, "AG_LS_PROXY").is_none());
+        assert_eq!(
+            parse_env_file_var(&removed_str, "FOO").as_deref(),
+            Some("bar")
+        );
     }
 }

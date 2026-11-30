@@ -2,7 +2,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{bail, Result};
+#[allow(unused_imports)]
+use anyhow::{bail, Context, Result};
 
 use crate::core::discovery::{self, ThirdPartyTraceKind};
 use crate::net::{detector, hosts, nrpt};
@@ -39,7 +40,10 @@ impl Conflict {
             | ConflictCategory::HostsEntry
             | ConflictCategory::ThirdPartyService
             | ConflictCategory::ResidualArtifact => true,
-            ConflictCategory::StaleAgLsProxy => self.description.contains("[Machine]"),
+            ConflictCategory::StaleAgLsProxy => {
+                self.description.contains("[Machine]")
+                    || self.description.contains("[/etc/environment]")
+            }
         }
     }
 
@@ -52,8 +56,20 @@ impl Conflict {
 impl std::fmt::Display for ConflictCategory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NrptStale => write!(f, "Stale NRPT rule"),
-            Self::NrptThirdParty => write!(f, "Conflicting NRPT rule"),
+            Self::NrptStale => {
+                if cfg!(target_os = "linux") {
+                    write!(f, "Stale systemd-resolved rule")
+                } else {
+                    write!(f, "Stale NRPT rule")
+                }
+            }
+            Self::NrptThirdParty => {
+                if cfg!(target_os = "linux") {
+                    write!(f, "Conflicting systemd-resolved rule")
+                } else {
+                    write!(f, "Conflicting NRPT rule")
+                }
+            }
             Self::HostsEntry => write!(f, "Hosts file conflict"),
             Self::ThirdPartyService => write!(f, "Third-party unlocker"),
             Self::ResidualArtifact => write!(f, "Residual unlocker folder"),
@@ -70,14 +86,20 @@ impl std::fmt::Display for ConflictCategory {
 pub fn scan_all_conflicts() -> Result<Vec<Conflict>> {
     let mut conflicts = Vec::new();
 
-    // 1. NRPT rules
+    // 1. DNS policy rules (NRPT on Windows, systemd-resolved on Linux)
+    let policy_label = if cfg!(target_os = "linux") {
+        "systemd-resolved"
+    } else {
+        "NRPT"
+    };
     let nrpt_rules = nrpt::read_nrpt_rules().unwrap_or_default();
 
     for rule in nrpt::find_stale_rules(&nrpt_rules) {
         conflicts.push(Conflict {
             category: ConflictCategory::NrptStale,
             description: format!(
-                "NRPT rule '{}' points to {} (stale/unreachable). Namespaces: {}",
+                "{} rule '{}' points to {} (stale/unreachable). Namespaces: {}",
+                policy_label,
                 rule.key_name,
                 rule.dns_servers,
                 rule.namespaces.join(", ")
@@ -102,8 +124,8 @@ pub fn scan_all_conflicts() -> Result<Vec<Conflict>> {
             conflicts.push(Conflict {
                 category,
                 description: format!(
-                    "NRPT rule '{}' redirects googleapis.com to {}{}",
-                    rule.key_name, rule.dns_servers, note
+                    "{} rule '{}' redirects googleapis.com to {}{}",
+                    policy_label, rule.key_name, rule.dns_servers, note
                 ),
                 auto_fixable: true,
             });
@@ -154,7 +176,46 @@ pub fn scan_all_conflicts() -> Result<Vec<Conflict>> {
     );
     conflicts.extend(ag_conflicts);
 
+    #[cfg(target_os = "linux")]
+    if let Ok(home) = std::env::var("HOME") {
+        let home_dir = std::path::PathBuf::from(home);
+        for profile_name in [".bashrc", ".zshrc", ".profile"] {
+            let p = home_dir.join(profile_name);
+            if let Ok(content) = std::fs::read_to_string(&p) {
+                if let Some(val) = find_shell_profile_ag_ls_proxy(&content) {
+                    conflicts.push(Conflict {
+                        category: ConflictCategory::StaleAgLsProxy,
+                        description: format!(
+                            "[ShellProfile] {} defines AG_LS_PROXY={} — remove it manually from the file",
+                            p.display(),
+                            val
+                        ),
+                        auto_fixable: false,
+                    });
+                }
+            }
+        }
+    }
+
     Ok(conflicts)
+}
+
+/// Detect non-comment `AG_LS_PROXY=...` definitions in shell profile scripts (`~/.bashrc`, etc.).
+#[allow(dead_code)]
+pub fn find_shell_profile_ag_ls_proxy(content: &str) -> Option<String> {
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let body = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+        if let Some((k, v)) = body.split_once('=') {
+            if k.trim() == "AG_LS_PROXY" {
+                return Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Pure conflict detector for `AG_LS_PROXY` in User and Machine registry scopes.
@@ -208,7 +269,10 @@ fn is_local_port_open(port: u16) -> bool {
 /// Check if a third-party service can be auto-removed.
 fn matches_auto_fixable_service(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.contains("agunlocker") || lower.contains("antigravitybypass")
+    lower.contains("agunlocker")
+        || lower.contains("antigravitybypass")
+        || lower.contains("antigravity-bypass")
+        || lower.contains("ag-dns")
 }
 
 // ---------------------------------------------------------------------------
@@ -255,9 +319,18 @@ pub fn clean_conflicts(dry_run: bool) -> Result<Vec<String>> {
         match c.category {
             ConflictCategory::NrptStale | ConflictCategory::NrptThirdParty => {
                 if let Some(key) = extract_nrpt_key_from_desc(&c.description) {
+                    let policy_label = if cfg!(target_os = "linux") {
+                        "systemd-resolved"
+                    } else {
+                        "NRPT"
+                    };
                     match nrpt::delete_rule_key(&key) {
-                        Ok(()) => messages.push(format!("FIXED: Deleted NRPT rule '{}'", key)),
-                        Err(e) => messages.push(format!("FAILED: NRPT rule '{}': {}", key, e)),
+                        Ok(()) => {
+                            messages.push(format!("FIXED: Deleted {} rule '{}'", policy_label, key))
+                        }
+                        Err(e) => {
+                            messages.push(format!("FAILED: {} rule '{}': {}", policy_label, key, e))
+                        }
                     }
                 }
             }
@@ -277,7 +350,7 @@ pub fn clean_conflicts(dry_run: bool) -> Result<Vec<String>> {
                         Ok((u, m)) => {
                             proxy_cleaned = true;
                             messages.push(format!(
-                                "FIXED: Removed stale AG_LS_PROXY (User: {}, Machine: {}) and broadcast WM_SETTINGCHANGE. Restart Antigravity to apply.",
+                                "FIXED: Removed stale AG_LS_PROXY (User: {}, Machine: {}). Restart Antigravity to apply.",
                                 u, m
                             ));
                         }
@@ -320,17 +393,25 @@ pub fn apply_vpn_routing(status: &detector::NetStatus) -> Result<VpnApplyOutcome
     let rules = nrpt::read_nrpt_rules().unwrap_or_default();
     let nrpt_conflicts = nrpt::find_conflicting_rules(&rules);
     let has_ours = rules.iter().any(|r| r.is_ours);
+    let policy_label = if cfg!(target_os = "linux") {
+        "systemd-resolved"
+    } else {
+        "NRPT"
+    };
     if !nrpt_conflicts.is_empty() || has_ours {
-        uac::require_admin("delete conflicting NRPT rules")?;
+        uac::require_admin(&format!("delete conflicting {} rules", policy_label))?;
         for r in &nrpt_conflicts {
             let _ = nrpt::delete_rule_key(&r.key_name);
-            logs.push(format!("Deleted conflicting NRPT rule: {}", r.key_name));
+            logs.push(format!(
+                "Deleted conflicting {} rule: {}",
+                policy_label, r.key_name
+            ));
         }
         let _ = nrpt::delete_our_rules();
     }
 
     let _ = nrpt::flush_dns();
-    logs.push("DNS cache flushed (ipconfig /flushdns).".into());
+    logs.push("DNS cache flushed.".into());
 
     let tun_active = !status.tun_adapters.is_empty() || status.fakeip.detected;
     if tun_active {
@@ -375,23 +456,42 @@ fn clean_hosts_conflicts() -> Result<()> {
     hosts::write_hosts_file(&cleaned)
 }
 
+#[allow(dead_code)]
 fn is_service_running(service_name: &str) -> bool {
-    let Ok(out) = std::process::Command::new("sc")
-        .args(["query", service_name])
-        .output()
-    else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.contains("RUNNING")
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(out) = std::process::Command::new("sc")
+            .args(["query", service_name])
+            .output()
+        else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.contains("RUNNING")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("systemctl")
+            .args(["is-active", "--quiet", service_name])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = service_name;
+        false
+    }
 }
 
 /// Recursively clear readonly attributes and remove a directory.
+#[allow(dead_code)]
 pub fn remove_dir_force(dir: &Path) -> std::io::Result<()> {
     clear_readonly_recursive(dir)?;
     std::fs::remove_dir_all(dir)
 }
 
+#[allow(dead_code)]
 fn clear_readonly_recursive(path: &Path) -> std::io::Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         let mut perms = meta.permissions();
@@ -410,45 +510,90 @@ fn clear_readonly_recursive(path: &Path) -> std::io::Result<()> {
 }
 
 fn clean_third_party_service(description: &str) -> Result<String> {
-    if description.contains("AGUnlocker") {
-        let was_running = is_service_running("AGUnlocker");
-        if was_running {
-            let _ = std::process::Command::new("sc")
-                .args(["stop", "AGUnlocker"])
-                .output();
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        let _ = std::process::Command::new("sc")
-            .args(["delete", "AGUnlocker"])
-            .output();
-
-        let mut removed_dir = false;
-        if let Ok(pd) = std::env::var("ProgramData") {
-            let dir = std::path::PathBuf::from(&pd).join("AGUnlocker");
-            if dir.exists() {
-                if let Err(e) = remove_dir_force(&dir) {
-                    bail!(
-                        "Не удалось удалить остаточную папку {} (заблокирована другим процессом или нет прав): {}",
-                        dir.display(),
-                        e
-                    );
-                }
-                removed_dir = true;
+    #[cfg(target_os = "windows")]
+    {
+        if description.contains("AGUnlocker") {
+            let was_running = is_service_running("AGUnlocker");
+            if was_running {
+                let _ = std::process::Command::new("sc")
+                    .args(["stop", "AGUnlocker"])
+                    .output();
+                std::thread::sleep(Duration::from_millis(500));
             }
+            let _ = std::process::Command::new("sc")
+                .args(["delete", "AGUnlocker"])
+                .output();
+
+            let mut removed_dir = false;
+            if let Ok(pd) = std::env::var("ProgramData") {
+                let dir = std::path::PathBuf::from(&pd).join("AGUnlocker");
+                if dir.exists() {
+                    if let Err(e) = remove_dir_force(&dir) {
+                        bail!(
+                            "Не удалось удалить остаточную папку {} (заблокирована другим процессом или нет прав): {}",
+                            dir.display(),
+                            e
+                        );
+                    }
+                    removed_dir = true;
+                }
+            }
+
+            return Ok(match (was_running, removed_dir) {
+                (true, true) => "Остановлена служба AGUnlocker и удалена папка данных".into(),
+                (false, true) => "Удалена остаточная папка AGUnlocker".into(),
+                _ => "Очищена регистрация службы AGUnlocker".into(),
+            });
         }
 
-        return Ok(match (was_running, removed_dir) {
-            (true, true) => "Остановлена служба AGUnlocker и удалена папка данных".into(),
-            (false, true) => "Удалена остаточная папка AGUnlocker".into(),
-            _ => "Очищена регистрация службы AGUnlocker".into(),
-        });
+        if description.contains("AntigravityBypassRussia") {
+            let _ = std::process::Command::new("schtasks")
+                .args(["/Delete", "/TN", "AntigravityBypassRussia", "/F"])
+                .output();
+            return Ok("Deleted scheduled task AntigravityBypassRussia".into());
+        }
     }
 
-    if description.contains("AntigravityBypassRussia") {
-        let _ = std::process::Command::new("schtasks")
-            .args(["/Delete", "/TN", "AntigravityBypassRussia", "/F"])
-            .output();
-        return Ok("Deleted scheduled task AntigravityBypassRussia".into());
+    #[cfg(target_os = "linux")]
+    {
+        for unit_base in ["antigravity-bypass-russia", "ag-dns"] {
+            if description.contains(unit_base) {
+                let unit = format!("{}.service", unit_base);
+                let _ = std::process::Command::new("systemctl")
+                    .args(["disable", "--now", &unit])
+                    .output();
+                let mut removed = Vec::new();
+                for dir in ["/etc/systemd/system", "/usr/lib/systemd/system"] {
+                    let p = std::path::Path::new(dir).join(&unit);
+                    if p.exists() {
+                        std::fs::remove_file(&p).with_context(|| {
+                            format!("Cannot remove {} (root/sudo required)", p.display())
+                        })?;
+                        removed.push(p.display().to_string());
+                    }
+                }
+                if let Ok(home) = std::env::var("HOME") {
+                    let user_unit = std::path::PathBuf::from(home)
+                        .join(".config/systemd/user")
+                        .join(&unit);
+                    if user_unit.exists() {
+                        let _ = std::process::Command::new("systemctl")
+                            .args(["--user", "disable", "--now", &unit])
+                            .output();
+                        let _ = std::fs::remove_file(&user_unit);
+                        removed.push(user_unit.display().to_string());
+                    }
+                }
+                let _ = std::process::Command::new("systemctl")
+                    .arg("daemon-reload")
+                    .output();
+                return Ok(format!(
+                    "Removed third-party systemd unit {} ({})",
+                    unit,
+                    removed.join(", ")
+                ));
+            }
+        }
     }
 
     Ok(format!("No automatic cleanup for: {}", description))
@@ -504,5 +649,20 @@ mod tests {
 
         remove_dir_force(&target).unwrap();
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn test_find_shell_profile_ag_ls_proxy() {
+        let bashrc = "\
+# ~/.bashrc
+# export AG_LS_PROXY=http://127.0.0.1:9999
+export PATH=$HOME/.local/bin:$PATH
+export AG_LS_PROXY=\"http://127.0.0.1:7897\"
+";
+        assert_eq!(
+            find_shell_profile_ag_ls_proxy(bashrc).as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert!(find_shell_profile_ag_ls_proxy("# nothing here\nexport FOO=bar\n").is_none());
     }
 }

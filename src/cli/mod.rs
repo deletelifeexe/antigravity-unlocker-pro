@@ -338,8 +338,13 @@ fn cmd_net_status() -> Result<()> {
         }
     }
 
-    // NRPT
-    println!("\nNRPT rules:");
+    // DNS policy rules (NRPT on Windows / systemd-resolved on Linux)
+    let dns_label = if cfg!(target_os = "linux") {
+        "systemd-resolved rules"
+    } else {
+        "NRPT rules"
+    };
+    println!("\n{}:", dns_label);
     match nrpt::read_nrpt_rules() {
         Ok(rules) if rules.is_empty() => println!("  (none)"),
         Ok(rules) => {
@@ -354,7 +359,7 @@ fn cmd_net_status() -> Result<()> {
                 );
             }
         }
-        Err(e) => println!("  Error reading NRPT: {}", e),
+        Err(e) => println!("  Error reading {}: {}", dns_label, e),
     }
 
     // Hosts
@@ -542,7 +547,12 @@ fn apply_proxy_mode(proxy_url: &str, background: bool) -> Result<()> {
 
 fn apply_smartdns_mode(doh: Option<&str>, dns: Option<&str>, background: bool) -> Result<()> {
     println!("Mode: smartdns\n");
-    uac::require_admin("smartdns (NRPT rules)")?;
+    let policy_name = if cfg!(target_os = "linux") {
+        "systemd-resolved"
+    } else {
+        "NRPT"
+    };
+    uac::require_admin(&format!("smartdns ({} rules)", policy_name))?;
 
     if background {
         let exe = std::env::current_exe()?.display().to_string();
@@ -583,7 +593,14 @@ fn apply_smartdns_mode(doh: Option<&str>, dns: Option<&str>, background: bool) -
     drop(state);
 
     println!("\n✓ SmartDNS mode applied. Forwarder running in the foreground.");
-    println!("  Press Ctrl+C to stop (NRPT rules will be auto-removed).");
+    println!(
+        "  Press Ctrl+C to stop ({} rules will be auto-removed).",
+        if cfg!(target_os = "linux") {
+            "systemd-resolved"
+        } else {
+            "NRPT"
+        }
+    );
 
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -654,7 +671,12 @@ fn cmd_diagnose(export_safe: bool) -> Result<()> {
     println!("=== Antigravity Unlocker Pro — 5-Step E2E Diagnostics ===\n");
 
     println!(
-        "[1/5] Детектор конфликта DNS (NRPT / FakeIP) [{} ms]",
+        "[1/5] Детектор конфликта DNS ({} / FakeIP) [{} ms]",
+        if cfg!(target_os = "linux") {
+            "systemd-resolved"
+        } else {
+            "NRPT"
+        },
         e2e_rep.dns_check.latency_ms
     );
     println!("  {}", e2e_rep.dns_check.detail);
@@ -764,7 +786,7 @@ fn cmd_fix(dry_run: bool) -> Result<()> {
     let rep = self_heal::run_self_heal(dry_run)?;
 
     println!(
-        "План действий (режим: {}, UAC требуется: {}):",
+        "План действий (режим: {}, root/admin требуется: {}):",
         rep.plan.target_mode,
         if rep.plan.requires_admin {
             "да"

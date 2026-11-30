@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release tag (e.g. v1.0.0) when triggered manually"
+        description: "Optional release tag (e.g. v1.1.0) when triggered manually"
         required: false
         default: ""
 
@@ -15,8 +15,8 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build & Publish Windows Release
+  build-windows:
+    name: Build Windows x86_64
     runs-on: windows-latest
 
     steps:
@@ -46,25 +46,96 @@ jobs:
       - name: Run unit tests
         run: cargo test --locked
 
-      - name: Build portable release binary
+      - name: Build portable Windows release binary
         run: cargo build --release --locked
 
-      - name: Generate SHA-256 checksums
-        shell: pwsh
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-unlocker-pro-windows-x86_64
+          path: target/release/antigravity-unlocker-pro.exe
+
+  build-linux:
+    name: Build Linux x86_64
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GUI/Wayland system dependencies
         run: |
-          $exe = Get-Item "target\release\antigravity-unlocker-pro.exe"
-          $hash = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash.ToLower()
-          "$hash  antigravity-unlocker-pro.exe" | Out-File -FilePath "target\release\sha256sum.txt" -Encoding ascii
-          Get-Content "target\release\sha256sum.txt"
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgl1-mesa-dev \
+            pkg-config
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-release-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build portable Linux release binary
+        run: cargo build --release --locked
+
+      - name: Stage Linux binary
+        run: cp target/release/antigravity-unlocker-pro target/release/antigravity-unlocker-pro-linux-x86_64
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-unlocker-pro-linux-x86_64
+          path: target/release/antigravity-unlocker-pro-linux-x86_64
+
+  release:
+    name: Publish Combined GitHub Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify checksums and generate sha256sum.txt
+        working-directory: dist
+        run: |
+          chmod +x antigravity-unlocker-pro-linux-x86_64
+          sha256sum antigravity-unlocker-pro.exe antigravity-unlocker-pro-linux-x86_64 > sha256sum.txt
+          cat sha256sum.txt
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: |
-            target/release/antigravity-unlocker-pro.exe
-            target/release/sha256sum.txt
+            dist/antigravity-unlocker-pro.exe
+            dist/antigravity-unlocker-pro-linux-x86_64
+            dist/sha256sum.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

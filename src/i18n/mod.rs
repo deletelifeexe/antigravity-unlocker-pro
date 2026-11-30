@@ -32,16 +32,44 @@ impl Lang {
     }
 }
 
-/// Detect the system UI language via Windows Locale API (`GetUserDefaultUILanguage`).
+/// Detect the system UI language via Windows Locale API or POSIX `LC_ALL`/`LC_MESSAGES`/`LANG`.
 pub fn detect_system_language() -> Lang {
-    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 
-    let lang_id: u16 = unsafe { GetUserDefaultUILanguage() };
-    let primary_lang = lang_id & 0x03FF;
-    match primary_lang {
-        0x19 => Lang::Ru, // LANG_RUSSIAN
-        0x04 => Lang::Zh, // LANG_CHINESE
-        _ => Lang::En,
+        let lang_id: u16 = unsafe { GetUserDefaultUILanguage() };
+        let primary_lang = lang_id & 0x03FF;
+        match primary_lang {
+            0x19 => Lang::Ru, // LANG_RUSSIAN
+            0x04 => Lang::Zh, // LANG_CHINESE
+            _ => Lang::En,
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(val) = std::env::var(var) {
+                if !val.trim().is_empty() {
+                    return detect_lang_from_locale_str(&val);
+                }
+            }
+        }
+        Lang::En
+    }
+}
+
+/// Map a POSIX locale string (e.g. `ru_RU.UTF-8`, `zh_CN.UTF-8`, `en_US.UTF-8`) to `Lang`.
+#[allow(dead_code)]
+pub fn detect_lang_from_locale_str(locale: &str) -> Lang {
+    let lower = locale.trim().to_ascii_lowercase();
+    if lower.starts_with("ru") {
+        Lang::Ru
+    } else if lower.starts_with("zh") {
+        Lang::Zh
+    } else {
+        Lang::En
     }
 }
 
@@ -373,21 +401,75 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::Ru, TextKey::RoleAdmin) => "Администратор",
         (Lang::Zh, TextKey::RoleAdmin) => "管理员",
 
-        (Lang::En, TextKey::RoleUserNoUac) => "Standard user (no UAC)",
-        (Lang::Ru, TextKey::RoleUserNoUac) => "Обычный пользователь (без UAC)",
-        (Lang::Zh, TextKey::RoleUserNoUac) => "标准用户（无 UAC 权限）",
+        (Lang::En, TextKey::RoleUserNoUac) => {
+            if cfg!(target_os = "linux") {
+                "Standard user (no root)"
+            } else {
+                "Standard user (no UAC)"
+            }
+        }
+        (Lang::Ru, TextKey::RoleUserNoUac) => {
+            if cfg!(target_os = "linux") {
+                "Обычный пользователь (без root)"
+            } else {
+                "Обычный пользователь (без UAC)"
+            }
+        }
+        (Lang::Zh, TextKey::RoleUserNoUac) => {
+            if cfg!(target_os = "linux") {
+                "标准用户（无 root 权限）"
+            } else {
+                "标准用户（无 UAC 权限）"
+            }
+        }
 
         (Lang::En, TextKey::UacBannerTitle) => "Administrator privileges required",
         (Lang::Ru, TextKey::UacBannerTitle) => "Требуются права администратора",
         (Lang::Zh, TextKey::UacBannerTitle) => "需要管理员权限",
 
-        (Lang::En, TextKey::UacBannerDesc) => "Modifying NRPT, hosts, system environment variables (Machine), or Windows services requires UAC elevation.",
-        (Lang::Ru, TextKey::UacBannerDesc) => "Для изменения NRPT, файла hosts, системных переменных (Machine) или служб перезапустите программу от имени администратора.",
-        (Lang::Zh, TextKey::UacBannerDesc) => "修改 NRPT、hosts、系统环境变量或服务需要管理员权限，请提权后重启本程序。",
+        (Lang::En, TextKey::UacBannerDesc) => {
+            if cfg!(target_os = "linux") {
+                "Modifying systemd-resolved, /etc/hosts, /etc/environment, or systemd services requires root privileges (pkexec / sudo)."
+            } else {
+                "Modifying NRPT, hosts, system environment variables (Machine), or Windows services requires UAC elevation."
+            }
+        }
+        (Lang::Ru, TextKey::UacBannerDesc) => {
+            if cfg!(target_os = "linux") {
+                "Для изменения systemd-resolved, /etc/hosts, /etc/environment или служб systemd перезапустите программу с правами root (pkexec / sudo)."
+            } else {
+                "Для изменения NRPT, файла hosts, системных переменных (Machine) или служб перезапустите программу от имени администратора."
+            }
+        }
+        (Lang::Zh, TextKey::UacBannerDesc) => {
+            if cfg!(target_os = "linux") {
+                "修改 systemd-resolved、/etc/hosts、/etc/environment 或 systemd 服务需要 root 权限（pkexec / sudo）。"
+            } else {
+                "修改 NRPT、hosts、系统环境变量或服务需要管理员权限，请提权后重启本程序。"
+            }
+        }
 
-        (Lang::En, TextKey::BtnRelaunchAdmin) => "Restart as Administrator",
-        (Lang::Ru, TextKey::BtnRelaunchAdmin) => "Перезапустить от имени администратора",
-        (Lang::Zh, TextKey::BtnRelaunchAdmin) => "以管理员身份重启",
+        (Lang::En, TextKey::BtnRelaunchAdmin) => {
+            if cfg!(target_os = "linux") {
+                "Restart as Root (pkexec)"
+            } else {
+                "Restart as Administrator"
+            }
+        }
+        (Lang::Ru, TextKey::BtnRelaunchAdmin) => {
+            if cfg!(target_os = "linux") {
+                "Перезапустить с правами root"
+            } else {
+                "Перезапустить от имени администратора"
+            }
+        }
+        (Lang::Zh, TextKey::BtnRelaunchAdmin) => {
+            if cfg!(target_os = "linux") {
+                "以 root 身份重启"
+            } else {
+                "以管理员身份重启"
+            }
+        }
 
         (Lang::En, TextKey::RestartBannerTitle) => "Restart Antigravity required",
         (Lang::Ru, TextKey::RestartBannerTitle) => "Требуется перезапуск Antigravity",
@@ -477,13 +559,43 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::Ru, TextKey::ModeSmartDns) => "SmartDNS / DoH",
         (Lang::Zh, TextKey::ModeSmartDns) => "SmartDNS / DoH",
 
-        (Lang::En, TextKey::DescModeAuto) => "Automatically detects active VPN/TUN, local proxy port, or falls back to SmartDNS without NRPT conflicts.",
-        (Lang::Ru, TextKey::DescModeAuto) => "Автоматически определит активный VPN/TUN, локальный прокси-порт или SmartDNS без конфликтов NRPT.",
+        (Lang::En, TextKey::DescModeAuto) => {
+            if cfg!(target_os = "linux") {
+                "Automatically detects active VPN/TUN, local proxy port, or falls back to SmartDNS without systemd-resolved conflicts."
+            } else {
+                "Automatically detects active VPN/TUN, local proxy port, or falls back to SmartDNS without NRPT conflicts."
+            }
+        }
+        (Lang::Ru, TextKey::DescModeAuto) => {
+            if cfg!(target_os = "linux") {
+                "Автоматически определит активный VPN/TUN, локальный прокси-порт или SmartDNS без конфликтов systemd-resolved."
+            } else {
+                "Автоматически определит активный VPN/TUN, локальный прокси-порт или SmartDNS без конфликтов NRPT."
+            }
+        }
         (Lang::Zh, TextKey::DescModeAuto) => "自动检测运行中的 VPN/TUN、本地代理端口或启用无冲突的 SmartDNS。",
 
-        (Lang::En, TextKey::DescModeVpn) => "Clears conflicting NRPT rules and stale AG_LS_PROXY when TUN is active; if TUN is off, routes via working local proxy port.",
-        (Lang::Ru, TextKey::DescModeVpn) => "Очистит конфликтующие правила NRPT и зависший AG_LS_PROXY при активном TUN; без TUN подключит рабочий локальный прокси-порт.",
-        (Lang::Zh, TextKey::DescModeVpn) => "在 TUN 开启时清理冲突的 NRPT 和残留 AG_LS_PROXY；未开 TUN 时通过本地可用代理端口连接。",
+        (Lang::En, TextKey::DescModeVpn) => {
+            if cfg!(target_os = "linux") {
+                "Clears conflicting systemd-resolved rules and stale AG_LS_PROXY when TUN is active; if TUN is off, routes via working local proxy port."
+            } else {
+                "Clears conflicting NRPT rules and stale AG_LS_PROXY when TUN is active; if TUN is off, routes via working local proxy port."
+            }
+        }
+        (Lang::Ru, TextKey::DescModeVpn) => {
+            if cfg!(target_os = "linux") {
+                "Очистит конфликтующие правила systemd-resolved и зависший AG_LS_PROXY при активном TUN; без TUN подключит рабочий локальный прокси-порт."
+            } else {
+                "Очистит конфликтующие правила NRPT и зависший AG_LS_PROXY при активном TUN; без TUN подключит рабочий локальный прокси-порт."
+            }
+        }
+        (Lang::Zh, TextKey::DescModeVpn) => {
+            if cfg!(target_os = "linux") {
+                "在 TUN 开启时清理冲突的 systemd-resolved 规则和残留 AG_LS_PROXY；未开 TUN 时通过本地可用代理端口连接。"
+            } else {
+                "在 TUN 开启时清理冲突的 NRPT 和残留 AG_LS_PROXY；未开 TUN 时通过本地可用代理端口连接。"
+            }
+        }
 
         (Lang::En, TextKey::LabelProxyUrl) => "Proxy (user:pass@host:port):",
         (Lang::Ru, TextKey::LabelProxyUrl) => "Прокси (user:pass@host:port):",
@@ -541,13 +653,49 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::Ru, TextKey::DiagPending) => "Диагностика ещё выполняется или не запускалась.",
         (Lang::Zh, TextKey::DiagPending) => "诊断仍在运行或尚未开始。",
 
-        (Lang::En, TextKey::DiagStep1Title) => "1. DNS Conflict Detector (NRPT / FakeIP)",
-        (Lang::Ru, TextKey::DiagStep1Title) => "1. Детектор конфликта DNS (NRPT / FakeIP)",
-        (Lang::Zh, TextKey::DiagStep1Title) => "1. DNS 冲突检测 (NRPT / FakeIP)",
+        (Lang::En, TextKey::DiagStep1Title) => {
+            if cfg!(target_os = "linux") {
+                "1. DNS Conflict Detector (systemd-resolved / FakeIP)"
+            } else {
+                "1. DNS Conflict Detector (NRPT / FakeIP)"
+            }
+        }
+        (Lang::Ru, TextKey::DiagStep1Title) => {
+            if cfg!(target_os = "linux") {
+                "1. Детектор конфликта DNS (systemd-resolved / FakeIP)"
+            } else {
+                "1. Детектор конфликта DNS (NRPT / FakeIP)"
+            }
+        }
+        (Lang::Zh, TextKey::DiagStep1Title) => {
+            if cfg!(target_os = "linux") {
+                "1. DNS 冲突检测 (systemd-resolved / FakeIP)"
+            } else {
+                "1. DNS 冲突检测 (NRPT / FakeIP)"
+            }
+        }
 
-        (Lang::En, TextKey::DiagStep1Rec) => "Click 'Fix Automatically' on the Home tab to clean stale NRPT/hosts rules.",
-        (Lang::Ru, TextKey::DiagStep1Rec) => "Нажмите «Исправить автоматически» на вкладке «Главная» для очистки конфликтов NRPT/hosts.",
-        (Lang::Zh, TextKey::DiagStep1Rec) => "请在主页点击“自动修复”以清理失效的 NRPT/hosts 规则。",
+        (Lang::En, TextKey::DiagStep1Rec) => {
+            if cfg!(target_os = "linux") {
+                "Click 'Fix Automatically' on the Home tab to clean stale systemd-resolved/hosts rules."
+            } else {
+                "Click 'Fix Automatically' on the Home tab to clean stale NRPT/hosts rules."
+            }
+        }
+        (Lang::Ru, TextKey::DiagStep1Rec) => {
+            if cfg!(target_os = "linux") {
+                "Нажмите «Исправить автоматически» на вкладке «Главная» для очистки конфликтов systemd-resolved/hosts."
+            } else {
+                "Нажмите «Исправить автоматически» на вкладке «Главная» для очистки конфликтов NRPT/hosts."
+            }
+        }
+        (Lang::Zh, TextKey::DiagStep1Rec) => {
+            if cfg!(target_os = "linux") {
+                "请在主页点击“自动修复”以清理失效的 systemd-resolved/hosts 规则。"
+            } else {
+                "请在主页点击“自动修复”以清理失效的 NRPT/hosts 规则。"
+            }
+        }
 
         (Lang::En, TextKey::DiagStep2Title) => "2. TLS/HTTPS to Google API (daily-cloudcode-pa.googleapis.com)",
         (Lang::Ru, TextKey::DiagStep2Title) => "2. TLS/HTTPS до Google API (daily-cloudcode-pa.googleapis.com)",
@@ -565,9 +713,27 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::Ru, TextKey::DiagStep3RecRu) => "Смените узел в вашем VPN / прокси на США или Европу и перезапустите Antigravity.",
         (Lang::Zh, TextKey::DiagStep3RecRu) => "请将 VPN/代理节点切换至美国、欧洲或其他受支持地区，并重启 Antigravity。",
 
-        (Lang::En, TextKey::DiagStep3RecIpv6) => "Disable IPv6 on your Windows adapter or enable IPv6 inside your TUN client.",
-        (Lang::Ru, TextKey::DiagStep3RecIpv6) => "Отключите IPv6 в настройках сетевого адаптера Windows или включите IPv6 в TUN.",
-        (Lang::Zh, TextKey::DiagStep3RecIpv6) => "请在 Windows 网卡设置中禁用 IPv6，或在 TUN 客户端中启用 IPv6。",
+        (Lang::En, TextKey::DiagStep3RecIpv6) => {
+            if cfg!(target_os = "linux") {
+                "Disable IPv6 on your network interface (NetworkManager) or enable IPv6 inside your TUN client."
+            } else {
+                "Disable IPv6 on your Windows adapter or enable IPv6 inside your TUN client."
+            }
+        }
+        (Lang::Ru, TextKey::DiagStep3RecIpv6) => {
+            if cfg!(target_os = "linux") {
+                "Отключите IPv6 в настройках сети (NetworkManager) или включите IPv6 в TUN."
+            } else {
+                "Отключите IPv6 в настройках сетевого адаптера Windows или включите IPv6 в TUN."
+            }
+        }
+        (Lang::Zh, TextKey::DiagStep3RecIpv6) => {
+            if cfg!(target_os = "linux") {
+                "请在系统网络设置 (NetworkManager) 中禁用 IPv6，或在 TUN 客户端中启用 IPv6。"
+            } else {
+                "请在 Windows 网卡设置中禁用 IPv6，或在 TUN 客户端中启用 IPv6。"
+            }
+        }
 
         (Lang::En, TextKey::DiagStep4Title) => "4. Client Patch & System Conflicts",
         (Lang::Ru, TextKey::DiagStep4Title) => "4. Состояние патча и конфликтов",
@@ -697,17 +863,71 @@ pub fn tr(lang: Lang, key: TextKey) -> &'static str {
         (Lang::Ru, TextKey::RollbackBullet2) => "• Восстановление оригинальных бинарников из .bak (с проверкой SHA-256)",
         (Lang::Zh, TextKey::RollbackBullet2) => "• 从 .bak 还原原始二进制文件（含 SHA-256 校验）",
 
-        (Lang::En, TextKey::RollbackBullet3) => "• Remove Antigravity NRPT rules and managed block in hosts",
-        (Lang::Ru, TextKey::RollbackBullet3) => "• Удаление правил NRPT Antigravity и блока в hosts",
-        (Lang::Zh, TextKey::RollbackBullet3) => "• 删除 Antigravity 的 NRPT 规则与 hosts 管理块",
+        (Lang::En, TextKey::RollbackBullet3) => {
+            if cfg!(target_os = "linux") {
+                "• Remove Antigravity systemd-resolved drop-in and managed block in /etc/hosts"
+            } else {
+                "• Remove Antigravity NRPT rules and managed block in hosts"
+            }
+        }
+        (Lang::Ru, TextKey::RollbackBullet3) => {
+            if cfg!(target_os = "linux") {
+                "• Удаление правил systemd-resolved Antigravity и блока в /etc/hosts"
+            } else {
+                "• Удаление правил NRPT Antigravity и блока в hosts"
+            }
+        }
+        (Lang::Zh, TextKey::RollbackBullet3) => {
+            if cfg!(target_os = "linux") {
+                "• 删除 Antigravity 的 systemd-resolved 配置与 /etc/hosts 管理块"
+            } else {
+                "• 删除 Antigravity 的 NRPT 规则与 hosts 管理块"
+            }
+        }
 
-        (Lang::En, TextKey::RollbackBullet4) => "• Stop/remove background task and delete AG_LS_PROXY (User & Machine)",
-        (Lang::Ru, TextKey::RollbackBullet4) => "• Остановка задачи и удаление AG_LS_PROXY (User и Machine)",
-        (Lang::Zh, TextKey::RollbackBullet4) => "• 停止后台任务并删除 AG_LS_PROXY（用户和系统范围）",
+        (Lang::En, TextKey::RollbackBullet4) => {
+            if cfg!(target_os = "linux") {
+                "• Stop/remove systemd service and delete AG_LS_PROXY (environment.d & /etc/environment)"
+            } else {
+                "• Stop/remove background task and delete AG_LS_PROXY (User & Machine)"
+            }
+        }
+        (Lang::Ru, TextKey::RollbackBullet4) => {
+            if cfg!(target_os = "linux") {
+                "• Остановка службы systemd и удаление AG_LS_PROXY (environment.d и /etc/environment)"
+            } else {
+                "• Остановка задачи и удаление AG_LS_PROXY (User и Machine)"
+            }
+        }
+        (Lang::Zh, TextKey::RollbackBullet4) => {
+            if cfg!(target_os = "linux") {
+                "• 停止 systemd 服务并删除 AG_LS_PROXY (environment.d 与 /etc/environment)"
+            } else {
+                "• 停止后台任务并删除 AG_LS_PROXY（用户和系统范围）"
+            }
+        }
 
-        (Lang::En, TextKey::RollbackBullet5) => "• Flush Windows DNS cache (ipconfig /flushdns)",
-        (Lang::Ru, TextKey::RollbackBullet5) => "• Сброс DNS-кэша (ipconfig /flushdns)",
-        (Lang::Zh, TextKey::RollbackBullet5) => "• 刷新 Windows DNS 缓存 (ipconfig /flushdns)",
+        (Lang::En, TextKey::RollbackBullet5) => {
+            if cfg!(target_os = "linux") {
+                "• Flush Linux DNS cache (resolvectl flush-caches)"
+            } else {
+                "• Flush Windows DNS cache (ipconfig /flushdns)"
+            }
+        }
+        (Lang::Ru, TextKey::RollbackBullet5) => {
+            if cfg!(target_os = "linux") {
+                "• Сброс DNS-кэша (resolvectl flush-caches)"
+            } else {
+                "• Сброс DNS-кэша (ipconfig /flushdns)"
+            }
+        }
+        (Lang::Zh, TextKey::RollbackBullet5) => {
+            if cfg!(target_os = "linux") {
+                "• 刷新 Linux DNS 缓存 (resolvectl flush-caches)"
+            } else {
+                "• 刷新 Windows DNS 缓存 (ipconfig /flushdns)"
+            }
+        }
 
         (Lang::En, TextKey::BtnConfirmRollback) => "Execute Full Rollback",
         (Lang::Ru, TextKey::BtnConfirmRollback) => "Выполнить полный откат",
@@ -882,10 +1102,18 @@ pub fn format_verdict_reason(lang: Lang, rep: &crate::diagnostics::e2e::E2eRepor
             "全部 5 项检查通过：DNS、Google ESF TLS、出口路由与客户端补丁均正常。".into()
         }
         (Lang::En, _) if !rep.dns_check.system_ok && rep.dns_check.nrpt_conflict_detected => {
-            "Windows system resolver cannot resolve Google API due to an NRPT conflict.".into()
+            if cfg!(target_os = "linux") {
+                "Linux system resolver cannot resolve Google API due to a systemd-resolved/hosts conflict.".into()
+            } else {
+                "Windows system resolver cannot resolve Google API due to an NRPT conflict.".into()
+            }
         }
         (Lang::Zh, _) if !rep.dns_check.system_ok && rep.dns_check.nrpt_conflict_detected => {
-            "由于 NRPT 规则冲突，Windows 系统 DNS 无法解析 Google API。".into()
+            if cfg!(target_os = "linux") {
+                "由于 systemd-resolved/hosts 规则冲突，Linux 系统 DNS 无法解析 Google API。".into()
+            } else {
+                "由于 NRPT 规则冲突，Windows 系统 DNS 无法解析 Google API。".into()
+            }
         }
         (Lang::En, _) if !rep.tls_check.ok => {
             format!(
@@ -900,10 +1128,18 @@ pub fn format_verdict_reason(lang: Lang, rep: &crate::diagnostics::e2e::E2eRepor
             )
         }
         (Lang::En, _) if rep.patch_and_conflicts.binaries.is_empty() => {
-            "Antigravity binaries (language_server / agy.exe) were not found.".into()
+            if cfg!(target_os = "linux") {
+                "Antigravity binaries (language_server / agy) were not found.".into()
+            } else {
+                "Antigravity binaries (language_server / agy.exe) were not found.".into()
+            }
         }
         (Lang::Zh, _) if rep.patch_and_conflicts.binaries.is_empty() => {
-            "未找到 Antigravity 可执行文件 (language_server / agy.exe)。".into()
+            if cfg!(target_os = "linux") {
+                "未找到 Antigravity 可执行文件 (language_server / agy)。".into()
+            } else {
+                "未找到 Antigravity 可执行文件 (language_server / agy.exe)。".into()
+            }
         }
         (Lang::En, _)
             if rep
@@ -980,5 +1216,12 @@ mod tests {
         assert_eq!(Lang::from_code("RU"), Some(Lang::Ru));
         assert_eq!(Lang::from_code("zh"), Some(Lang::Zh));
         assert_eq!(Lang::from_code("fr"), None);
+    }
+
+    #[test]
+    fn test_locale_string_detection() {
+        assert_eq!(detect_lang_from_locale_str("ru_RU.UTF-8"), Lang::Ru);
+        assert_eq!(detect_lang_from_locale_str("zh_CN.UTF-8"), Lang::Zh);
+        assert_eq!(detect_lang_from_locale_str("en_US.UTF-8"), Lang::En);
     }
 }

@@ -122,7 +122,12 @@ pub fn detect_active_route_label(status: &detector::NetStatus) -> String {
 
     let rules = nrpt::read_nrpt_rules().unwrap_or_default();
     if let Some(r) = rules.iter().find(|r| r.is_ours) {
-        return format!("SmartDNS NRPT → {}", r.dns_servers);
+        let policy_name = if cfg!(target_os = "linux") {
+            "SmartDNS (systemd-resolved)"
+        } else {
+            "SmartDNS NRPT"
+        };
+        return format!("{} → {}", policy_name, r.dns_servers);
     }
 
     "Прямое подключение (без VPN/прокси)".into()
@@ -184,13 +189,26 @@ pub fn evaluate_dns_conflict(
         nrpt_conflicts_count > 0 || (direct_ok && !system_ok && hosts_conflicts_count == 0);
     let hosts_conflict_detected = hosts_conflicts_count > 0;
 
+    let policy_label = if cfg!(target_os = "linux") {
+        "systemd-resolved"
+    } else {
+        "NRPT"
+    };
+    let os_label = if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        "Windows"
+    };
+
     let detail = if direct_ok && !system_ok {
         format!(
-            "Прямой DNS ({}) разрешил {} ({}), но системный резолвер Windows отказал — \
-             обнаружен конфликт NRPT/hosts!",
+            "Прямой DNS ({}) разрешил {} ({}), но системный резолвер {} отказал — \
+             обнаружен конфликт {}/hosts!",
             direct_dns_server,
             TARGET_API_HOST,
-            direct_ip.as_deref().unwrap_or("?")
+            direct_ip.as_deref().unwrap_or("?"),
+            os_label,
+            policy_label
         )
     } else if !direct_ok && !system_ok {
         format!(
@@ -199,8 +217,9 @@ pub fn evaluate_dns_conflict(
         )
     } else if nrpt_conflict_detected || hosts_conflict_detected {
         format!(
-            "Системный резолвер отвечает ({}), но найдены потенциальные конфликты (NRPT: {}, hosts: {})",
+            "Системный резолвер отвечает ({}), но найдены потенциальные конфликты ({}: {}, hosts: {})",
             system_ip.as_deref().unwrap_or("?"),
+            policy_label,
             nrpt_conflicts_count,
             hosts_conflicts_count
         )
@@ -226,7 +245,8 @@ pub fn evaluate_dns_conflict(
     }
 }
 
-/// Read the first valid IPv4 DNS server from Windows Tcpip Interfaces registry keys.
+/// Read the first valid IPv4 DNS server configured on active OS interfaces.
+#[cfg(target_os = "windows")]
 fn find_interface_dns_server() -> Option<String> {
     use windows_sys::Win32::System::Registry::*;
 
@@ -302,6 +322,7 @@ fn find_interface_dns_server() -> Option<String> {
     found
 }
 
+#[cfg(target_os = "windows")]
 fn read_reg_sz_opt(hkey: windows_sys::Win32::System::Registry::HKEY, name: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::*;
 
@@ -326,6 +347,59 @@ fn read_reg_sz_opt(hkey: windows_sys::Win32::System::Registry::HKEY, name: &str)
     let count = (size as usize) / 2;
     let len = buf[..count].iter().position(|&c| c == 0).unwrap_or(count);
     Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+#[allow(dead_code)]
+fn parse_resolvectl_dns_ipv4(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let after_colon = line.split_once(':').map(|(_, r)| r).unwrap_or(line);
+        for token in after_colon.split_whitespace() {
+            let clean = token.split('%').next().unwrap_or(token).trim();
+            if let Ok(ip) = clean.parse::<Ipv4Addr>() {
+                if !ip.is_loopback() && !detector::is_fakeip(ip) && !ip.is_unspecified() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn parse_resolv_conf_ipv4(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("nameserver") {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            if let Ok(ip) = token.parse::<Ipv4Addr>() {
+                if !ip.is_loopback() && !detector::is_fakeip(ip) && !ip.is_unspecified() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_interface_dns_server() -> Option<String> {
+    if let Ok(out) = std::process::Command::new("resolvectl").arg("dns").output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(ip) = parse_resolvectl_dns_ipv4(&text) {
+                return Some(ip);
+            }
+        }
+    }
+    if let Ok(resolv) = std::fs::read_to_string("/etc/resolv.conf") {
+        return parse_resolv_conf_ipv4(&resolv);
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn find_interface_dns_server() -> Option<String> {
+    None
 }
 
 /// Send a UDP DNS A query and return `(success, first_ipv4_if_any)`.
@@ -611,10 +685,21 @@ pub fn compute_verdict(
 ) -> (Verdict, String, String) {
     // 1. Critical network / DNS / TLS failures -> Error
     if !dns.system_ok && dns.nrpt_conflict_detected {
+        let (os_name, policy_name) = if cfg!(target_os = "linux") {
+            ("Linux", "systemd-resolved")
+        } else {
+            ("Windows", "NRPT")
+        };
         return (
             Verdict::Error,
-            "Системный резолвер Windows не разрешает API Google из-за конфликта NRPT".into(),
-            "Запустите `antigravity-unlocker-pro fix` для очистки зависших правил NRPT и восстановления DNS.".into(),
+            format!(
+                "Системный резолвер {} не разрешает API Google из-за конфликта {}",
+                os_name, policy_name
+            ),
+            format!(
+                "Запустите `antigravity-unlocker-pro fix` для очистки зависших правил {} и восстановления DNS.",
+                policy_name
+            ),
         );
     }
 
@@ -721,7 +806,26 @@ mod tests {
         assert!(res.direct_ok);
         assert!(!res.system_ok);
         assert!(res.nrpt_conflict_detected);
-        assert!(res.detail.contains("конфликт NRPT/hosts"));
+        assert!(res.detail.contains("конфликт"));
+    }
+
+    #[test]
+    fn test_parse_linux_dns_outputs() {
+        let resolvectl = "\
+Global:
+Link 2 (enp3s0): 192.168.1.1 8.8.8.8
+Link 5 (Meta): 198.18.0.2
+";
+        assert_eq!(
+            parse_resolvectl_dns_ipv4(resolvectl).as_deref(),
+            Some("192.168.1.1")
+        );
+
+        let resolv_conf = "nameserver 127.0.0.53\nnameserver 198.18.0.2\nnameserver 1.1.1.1\n";
+        assert_eq!(
+            parse_resolv_conf_ipv4(resolv_conf).as_deref(),
+            Some("1.1.1.1")
+        );
     }
 
     #[test]

@@ -46,21 +46,44 @@ pub fn launch_gui() -> Result<()> {
     Ok(())
 }
 
-/// Load Windows system fonts covering Latin, Cyrillic (`segoeui.ttf` / `arial.ttf` / `tahoma.ttf`)
-/// and CJK (`msyh.ttc` / `simhei.ttf` / `simsun.ttc`) so EN, RU, and ZH render cleanly.
+/// Load system fonts covering Latin, Cyrillic and CJK so EN, RU, and ZH render cleanly
+/// on both Windows (`segoeui.ttf` / `msyh.ttc`) and Linux (`NotoSans` / `DejaVuSans` / `NotoSansCJK`).
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
-    let latin_cyr_candidates = [
+    #[cfg(target_os = "windows")]
+    let latin_cyr_candidates: &[&str] = &[
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arial.ttf",
         r"C:\Windows\Fonts\tahoma.ttf",
     ];
-    let cjk_candidates = [
+    #[cfg(target_os = "windows")]
+    let cjk_candidates: &[&str] = &[
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\simhei.ttf",
         r"C:\Windows\Fonts\simsun.ttc",
     ];
+
+    #[cfg(target_os = "linux")]
+    let latin_cyr_candidates: &[&str] = &[
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+    ];
+    #[cfg(target_os = "linux")]
+    let cjk_candidates: &[&str] = &[
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    ];
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let latin_cyr_candidates: &[&str] = &[];
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let cjk_candidates: &[&str] = &[];
 
     let mut insert_pos = 0usize;
 
@@ -69,15 +92,15 @@ fn configure_fonts(ctx: &egui::Context) {
         .find_map(|p| std::fs::read(Path::new(p)).ok())
     {
         fonts.font_data.insert(
-            "windows_latin_cyr".to_owned(),
+            "system_latin_cyr".to_owned(),
             egui::FontData::from_owned(bytes),
         );
         if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            prop.insert(insert_pos, "windows_latin_cyr".to_owned());
+            prop.insert(insert_pos, "system_latin_cyr".to_owned());
             insert_pos += 1;
         }
         if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-            mono.push("windows_latin_cyr".to_owned());
+            mono.push("system_latin_cyr".to_owned());
         }
     }
 
@@ -87,12 +110,12 @@ fn configure_fonts(ctx: &egui::Context) {
     {
         fonts
             .font_data
-            .insert("windows_cjk".to_owned(), egui::FontData::from_owned(bytes));
+            .insert("system_cjk".to_owned(), egui::FontData::from_owned(bytes));
         if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            prop.insert(insert_pos, "windows_cjk".to_owned());
+            prop.insert(insert_pos, "system_cjk".to_owned());
         }
         if let Some(mono) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-            mono.push("windows_cjk".to_owned());
+            mono.push("system_cjk".to_owned());
         }
     }
 

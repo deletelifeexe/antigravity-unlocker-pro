@@ -9,10 +9,11 @@ use crate::core::discovery::{
 use crate::core::process;
 
 // ---------------------------------------------------------------------------
-// PE validation helpers
+// Binary format validation helpers (PE on Windows, ELF on Linux)
 // ---------------------------------------------------------------------------
 
 /// Minimal PE header validation: checks MZ, e_lfanew, and PE\0\0 signature.
+#[allow(dead_code)]
 fn validate_pe(data: &[u8]) -> Result<()> {
     if data.len() < 64 {
         bail!("File too small to be a valid PE ({} bytes)", data.len());
@@ -28,6 +29,49 @@ fn validate_pe(data: &[u8]) -> Result<()> {
         bail!("Missing PE\\0\\0 signature at offset {:#x}", e_lfanew);
     }
     Ok(())
+}
+
+/// Minimal ELF header validation: checks `\x7fELF`, EI_CLASS (32/64-bit), and EI_DATA.
+#[allow(dead_code)]
+pub fn validate_elf(data: &[u8]) -> Result<()> {
+    if data.len() < 52 {
+        bail!("File too small to be a valid ELF ({} bytes)", data.len());
+    }
+    if &data[0..4] != b"\x7fELF" {
+        bail!("Missing ELF magic header (\\x7fELF)");
+    }
+    let ei_class = data[4];
+    if ei_class != 1 && ei_class != 2 {
+        bail!("Invalid ELF class byte: {}", ei_class);
+    }
+    if ei_class == 2 && data.len() < 64 {
+        bail!(
+            "File too small for 64-bit ELF header ({} bytes)",
+            data.len()
+        );
+    }
+    let ei_data = data[5];
+    if ei_data != 1 && ei_data != 2 {
+        bail!("Invalid ELF endianness byte: {}", ei_data);
+    }
+    Ok(())
+}
+
+/// Validate binary header for the current target OS.
+fn validate_binary_format(data: &[u8]) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        validate_pe(data)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        validate_elf(data)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = data;
+        Ok(())
+    }
 }
 
 // Byte patterns (must match discovery.rs constants exactly).
@@ -150,8 +194,8 @@ pub fn patch_binary(path: &Path, dry_run: bool) -> Result<PatchResult> {
         // .bak exists from a previous clean run — proceed but don't overwrite it.
     }
 
-    // --- PE validation ---
-    validate_pe(&data)?;
+    // --- Binary header validation ---
+    validate_binary_format(&data)?;
 
     // --- Backup (.bak) ---
     let bak_path = discovery::bak_path_for(path);
@@ -188,8 +232,8 @@ pub fn patch_binary(path: &Path, dry_run: bool) -> Result<PatchResult> {
     let mut patched = data.clone();
     let (rc, pc) = apply_patches(&mut patched);
 
-    // Validate PE after patching.
-    validate_pe(&patched)?;
+    // Validate binary format after patching.
+    validate_binary_format(&patched)?;
 
     // The file size MUST NOT change.
     assert_eq!(
@@ -202,13 +246,37 @@ pub fn patch_binary(path: &Path, dry_run: bool) -> Result<PatchResult> {
 
     // --- Atomic write via temp file in the same directory ---
     let parent = path.parent().unwrap_or(Path::new("."));
+    #[cfg(target_os = "windows")]
     let tmp_path = parent.join(format!(".aup_tmp_{}.exe", std::process::id()));
+    #[cfg(not(target_os = "windows"))]
+    let tmp_path = parent.join(format!(".aup_tmp_{}", std::process::id()));
+
+    let orig_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
 
     std::fs::write(&tmp_path, &patched)
         .with_context(|| format!("Cannot write temp file: {}", tmp_path.display()))?;
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = orig_perms
+            .as_ref()
+            .map(|p| p.mode() | 0o755)
+            .unwrap_or(0o755);
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(mode)).with_context(
+            || {
+                format!(
+                    "Cannot set executable permissions on {}",
+                    tmp_path.display()
+                )
+            },
+        )?;
+    }
+    #[cfg(not(unix))]
+    let _ = orig_perms;
+
     // On Windows, rename (move) will fail if the target is locked.
-    // We try to ensure the file is released first.
+    // On Linux, wait if a process still executes the binary cleanly.
     process::wait_for_file_release(path, 5, Duration::from_millis(500))
         .with_context(|| format!("Target file is locked: {}", path.display()))?;
 
@@ -219,6 +287,15 @@ pub fn patch_binary(path: &Path, dry_run: bool) -> Result<PatchResult> {
             path.display()
         )
     })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode() | 0o755;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        }
+    }
 
     // --- Update state.json ---
     let mut state = discovery::load_state_json().unwrap_or_default();
@@ -254,11 +331,9 @@ pub fn patch_binary(path: &Path, dry_run: bool) -> Result<PatchResult> {
 }
 
 /// Simple ISO-8601 timestamp without pulling in the `chrono` crate.
+#[cfg(target_os = "windows")]
 fn chrono_now_iso() -> String {
-    // We use the Windows system time.
     use windows_sys::Win32::Foundation::SYSTEMTIME;
-    #[allow(unused_imports)]
-    use windows_sys::Win32::System::Threading::*;
 
     let mut st = SYSTEMTIME {
         wYear: 0,
@@ -278,6 +353,35 @@ fn chrono_now_iso() -> String {
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     )
+}
+
+#[cfg(target_os = "linux")]
+fn chrono_now_iso() -> String {
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&now, &mut tm).is_null() {
+            return format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec
+            );
+        }
+    }
+    "1970-01-01T00:00:00".to_string()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn chrono_now_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("unix:{secs}")
 }
 
 // ---------------------------------------------------------------------------
@@ -333,6 +437,21 @@ pub fn rollback_files() -> Result<Vec<String>> {
             )
         })?;
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(bak_path)
+                .map(|m| m.permissions().mode() | 0o755)
+                .unwrap_or(0o755);
+            std::fs::set_permissions(orig_path, std::fs::Permissions::from_mode(mode))
+                .with_context(|| {
+                    format!(
+                        "Cannot restore executable permissions: {}",
+                        orig_path.display()
+                    )
+                })?;
+        }
+
         // Remove the .bak file after successful restore.
         let _ = std::fs::remove_file(bak_path);
 
@@ -384,16 +503,82 @@ mod tests {
         buf
     }
 
-    #[test]
-    fn test_patch_preserves_size_and_pe() {
-        let dir = tempfile::tempdir().unwrap();
-        // Redirect state.json to temp dir so tests don't need real LOCALAPPDATA.
-        std::env::set_var("LOCALAPPDATA", dir.path());
-        let bin_path = dir.path().join("language_server.exe");
+    /// Build a minimal valid 64-bit ELF file containing the given payloads at known
+    /// offsets. The result passes `validate_elf`.
+    fn make_elf(payloads: &[(&[u8], usize)]) -> Vec<u8> {
+        let size = 512;
+        let mut buf = vec![0u8; size];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // EI_CLASS = ELFCLASS64
+        buf[5] = 1; // EI_DATA = ELFDATA2LSB
+        buf[6] = 1; // EI_VERSION = EV_CURRENT
+                    // e_type = ET_DYN (3), e_machine = EM_X86_64 (62)
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        for &(payload, offset) in payloads {
+            buf[offset..offset + payload.len()].copy_from_slice(payload);
+        }
+        buf
+    }
 
-        let pe = make_pe(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]);
-        let orig_len = pe.len();
-        std::fs::write(&bin_path, &pe).unwrap();
+    #[cfg(target_os = "windows")]
+    fn set_test_state_dir(dir: &Path) {
+        std::env::set_var("LOCALAPPDATA", dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_test_state_dir(dir: &Path) {
+        std::env::set_var("XDG_DATA_HOME", dir);
+    }
+
+    #[test]
+    fn test_validate_elf_headers() {
+        let valid = make_elf(&[]);
+        assert!(validate_elf(&valid).is_ok());
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'M';
+        assert!(validate_elf(&bad_magic).is_err());
+
+        let mut bad_class = valid.clone();
+        bad_class[4] = 9;
+        assert!(validate_elf(&bad_class).is_err());
+
+        assert!(validate_elf(&[0x7f, b'E', b'L', b'F']).is_err());
+    }
+
+    #[test]
+    fn test_elf_patch_preserves_size_and_header() {
+        let mut elf = make_elf(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]);
+        let orig_len = elf.len();
+        let orig_sha = sha256_hex(&elf);
+
+        let (rc, pc) = apply_patches(&mut elf);
+        assert_eq!(rc, 1);
+        assert_eq!(pc, 1);
+        assert_eq!(elf.len(), orig_len, "ELF file size must not change");
+        validate_elf(&elf).expect("Patched buffer must remain valid ELF");
+        assert_eq!(classify_signatures(&elf), SigStatus::Patched);
+        assert_ne!(sha256_hex(&elf), orig_sha);
+    }
+
+    #[test]
+    fn test_patch_preserves_size_and_binary_header() {
+        let dir = tempfile::tempdir().unwrap();
+        set_test_state_dir(dir.path());
+        #[cfg(target_os = "windows")]
+        let (bin_path, raw) = (
+            dir.path().join("language_server.exe"),
+            make_pe(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]),
+        );
+        #[cfg(target_os = "linux")]
+        let (bin_path, raw) = (
+            dir.path().join("language_server_linux_x64"),
+            make_elf(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]),
+        );
+
+        let orig_len = raw.len();
+        std::fs::write(&bin_path, &raw).unwrap();
 
         let res = patch_binary(&bin_path, false).unwrap();
         assert!(!res.skipped);
@@ -402,17 +587,32 @@ mod tests {
 
         let patched_data = std::fs::read(&bin_path).unwrap();
         assert_eq!(patched_data.len(), orig_len, "File size must not change");
-        validate_pe(&patched_data).expect("Patched file must be valid PE");
+        validate_binary_format(&patched_data).expect("Patched file must have valid header");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&bin_path).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "Patched Linux binary must be executable");
+        }
     }
 
     #[test]
     fn test_idempotent_patch() {
         let dir = tempfile::tempdir().unwrap();
-        std::env::set_var("LOCALAPPDATA", dir.path());
-        let bin_path = dir.path().join("language_server.exe");
+        set_test_state_dir(dir.path());
+        #[cfg(target_os = "windows")]
+        let (bin_path, raw) = (
+            dir.path().join("language_server.exe"),
+            make_pe(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]),
+        );
+        #[cfg(target_os = "linux")]
+        let (bin_path, raw) = (
+            dir.path().join("language_server_linux_x64"),
+            make_elf(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]),
+        );
 
-        let pe = make_pe(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]);
-        std::fs::write(&bin_path, &pe).unwrap();
+        std::fs::write(&bin_path, &raw).unwrap();
 
         // First patch.
         let r1 = patch_binary(&bin_path, false).unwrap();
@@ -427,22 +627,28 @@ mod tests {
     #[test]
     fn test_bak_protection_already_patched() {
         let dir = tempfile::tempdir().unwrap();
-        let bin_path = dir.path().join("language_server.exe");
-        let bak_path = dir.path().join("language_server.exe.bak");
+        #[cfg(target_os = "windows")]
+        let (bin_path, bak_path, patched, clean) = (
+            dir.path().join("language_server.exe"),
+            dir.path().join("language_server.exe.bak"),
+            make_pe(&[(PATCH_REGION, 200), (PATCH_PROXY, 300)]),
+            make_pe(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]),
+        );
+        #[cfg(target_os = "linux")]
+        let (bin_path, bak_path, patched, clean) = (
+            dir.path().join("language_server_linux_x64"),
+            dir.path().join("language_server_linux_x64.bak"),
+            make_elf(&[(PATCH_REGION, 200), (PATCH_PROXY, 300)]),
+            make_elf(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]),
+        );
 
-        // Write an already-patched binary.
-        let pe = make_pe(&[(PATCH_REGION, 200), (PATCH_PROXY, 300)]);
-        std::fs::write(&bin_path, &pe).unwrap();
-
-        // Pre-create a .bak (simulating a previous clean backup).
-        let clean = make_pe(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]);
+        std::fs::write(&bin_path, &patched).unwrap();
         std::fs::write(&bak_path, &clean).unwrap();
         let bak_before = std::fs::read(&bak_path).unwrap();
 
         let res = patch_binary(&bin_path, false).unwrap();
         assert!(res.skipped);
 
-        // .bak must remain unchanged.
         let bak_after = std::fs::read(&bak_path).unwrap();
         assert_eq!(bak_before, bak_after, ".bak must not be overwritten");
     }
@@ -450,12 +656,20 @@ mod tests {
     #[test]
     fn test_no_bak_from_patched_file() {
         let dir = tempfile::tempdir().unwrap();
-        let bin_path = dir.path().join("language_server.exe");
-        let bak_path = dir.path().join("language_server.exe.bak");
+        #[cfg(target_os = "windows")]
+        let (bin_path, bak_path, patched) = (
+            dir.path().join("language_server.exe"),
+            dir.path().join("language_server.exe.bak"),
+            make_pe(&[(PATCH_REGION, 200), (PATCH_PROXY, 300)]),
+        );
+        #[cfg(target_os = "linux")]
+        let (bin_path, bak_path, patched) = (
+            dir.path().join("language_server_linux_x64"),
+            dir.path().join("language_server_linux_x64.bak"),
+            make_elf(&[(PATCH_REGION, 200), (PATCH_PROXY, 300)]),
+        );
 
-        // Write an already-patched binary with no existing .bak.
-        let pe = make_pe(&[(PATCH_REGION, 200), (PATCH_PROXY, 300)]);
-        std::fs::write(&bin_path, &pe).unwrap();
+        std::fs::write(&bin_path, &patched).unwrap();
 
         let res = patch_binary(&bin_path, false).unwrap();
         assert!(res.skipped, "Should skip already-patched file");
@@ -468,11 +682,12 @@ mod tests {
     #[test]
     fn test_unknown_signature_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let bin_path = dir.path().join("language_server.exe");
+        #[cfg(target_os = "windows")]
+        let (bin_path, raw) = (dir.path().join("language_server.exe"), make_pe(&[]));
+        #[cfg(target_os = "linux")]
+        let (bin_path, raw) = (dir.path().join("language_server_linux_x64"), make_elf(&[]));
 
-        // PE with no known signatures.
-        let pe = make_pe(&[]);
-        std::fs::write(&bin_path, &pe).unwrap();
+        std::fs::write(&bin_path, &raw).unwrap();
 
         let res = patch_binary(&bin_path, false).unwrap();
         assert!(res.skipped);
@@ -482,24 +697,27 @@ mod tests {
     #[test]
     fn test_rollback_via_bak() {
         let dir = tempfile::tempdir().unwrap();
-
-        // Override state path for testing.
         let state_path = dir.path().join("state.json");
 
-        let bin_path = dir.path().join("language_server.exe");
-        let bak_path = dir.path().join("language_server.exe.bak");
+        #[cfg(target_os = "windows")]
+        let (bin_path, bak_path, original, patched) = (
+            dir.path().join("language_server.exe"),
+            dir.path().join("language_server.exe.bak"),
+            make_pe(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]),
+            make_pe(&[(PATCH_REGION, 200), (PATCH_PROXY, 300)]),
+        );
+        #[cfg(target_os = "linux")]
+        let (bin_path, bak_path, original, patched) = (
+            dir.path().join("language_server_linux_x64"),
+            dir.path().join("language_server_linux_x64.bak"),
+            make_elf(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]),
+            make_elf(&[(PATCH_REGION, 200), (PATCH_PROXY, 300)]),
+        );
 
-        let original = make_pe(&[(ORIG_REGION, 200), (ORIG_PROXY, 300)]);
         let original_sha = sha256_hex(&original);
-
-        // Write patched file.
-        let patched = make_pe(&[(PATCH_REGION, 200), (PATCH_PROXY, 300)]);
         std::fs::write(&bin_path, &patched).unwrap();
-
-        // Write clean .bak.
         std::fs::write(&bak_path, &original).unwrap();
 
-        // Write state.json manually.
         let state = StateFile {
             entries: vec![StateEntry {
                 original_path: bin_path.display().to_string(),
@@ -514,8 +732,6 @@ mod tests {
         let json = serde_json::to_string_pretty(&state).unwrap();
         std::fs::write(&state_path, &json).unwrap();
 
-        // --- Rollback using the entry directly (bypassing the global path). ---
-        // We test the core logic by calling the internal restore function.
         let bak_data = std::fs::read(&bak_path).unwrap();
         let bak_sha = sha256_hex(&bak_data);
         assert_eq!(bak_sha, original_sha);

@@ -27,13 +27,24 @@ impl std::fmt::Display for HealAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CleanConflicts { count } => {
+                let dns_sys = if cfg!(target_os = "linux") {
+                    "systemd-resolved"
+                } else {
+                    "NRPT"
+                };
                 write!(
                     f,
-                    "Очистить системные конфликты (NRPT / hosts / сторонние утилиты): {}",
-                    count
+                    "Очистить системные конфликты ({} / hosts / сторонние утилиты): {}",
+                    dns_sys, count
                 )
             }
-            Self::FlushDns => write!(f, "Сбросить кэш DNS (ipconfig /flushdns)"),
+            Self::FlushDns => {
+                if cfg!(target_os = "linux") {
+                    write!(f, "Сбросить кэш DNS (resolvectl flush-caches)")
+                } else {
+                    write!(f, "Сбросить кэш DNS (ipconfig /flushdns)")
+                }
+            }
             Self::KillAntigravityProcesses => {
                 write!(
                     f,
@@ -158,7 +169,12 @@ pub fn run_self_heal(dry_run: bool) -> Result<SelfHealReport> {
     }
 
     if plan.requires_admin {
-        uac::require_admin("fix (очистка NRPT/hosts/служб)")?;
+        let msg = if cfg!(target_os = "linux") {
+            "fix (очистка systemd-resolved / hosts / служб)"
+        } else {
+            "fix (очистка NRPT / hosts / служб)"
+        };
+        uac::require_admin(msg)?;
     }
 
     let mut log = Vec::new();
@@ -176,7 +192,11 @@ pub fn run_self_heal(dry_run: bool) -> Result<SelfHealReport> {
                 }
             }
             HealAction::FlushDns => match nrpt::flush_dns() {
-                Ok(()) => log.push("DNS-кэш сброшен (ipconfig /flushdns)".into()),
+                Ok(()) => log.push(if cfg!(target_os = "linux") {
+                    "DNS-кэш сброшен (resolvectl flush-caches)".into()
+                } else {
+                    "DNS-кэш сброшен (ipconfig /flushdns)".into()
+                }),
                 Err(e) => log.push(format!("Предупреждение flushdns: {}", e)),
             },
             HealAction::KillAntigravityProcesses => {

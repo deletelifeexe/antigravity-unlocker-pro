@@ -148,8 +148,22 @@ fn current_username() -> Option<String> {
     std::env::var("USERNAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("USER").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::env::var("LOGNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .or_else(|| {
             std::env::var("USERPROFILE").ok().and_then(|p| {
+                std::path::Path::new(&p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+            })
+        })
+        .or_else(|| {
+            std::env::var("HOME").ok().and_then(|p| {
                 std::path::Path::new(&p)
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -169,11 +183,13 @@ pub fn sanitize_text(input: &str, username: Option<&str>) -> String {
 fn mask_user_paths(input: &str, username: Option<&str>) -> String {
     let mut out = input.to_string();
 
-    // Generic C:\Users\<name> and C:/Users/<name> replacement
+    // Generic C:\Users\<name>, C:/Users/<name>, and Linux /home/<name> replacement
     out = replace_users_segment(&out, "\\Users\\");
     out = replace_users_segment(&out, "/Users/");
     out = replace_users_segment(&out, "\\users\\");
     out = replace_users_segment(&out, "/users/");
+    out = replace_users_segment(&out, "/home/");
+    out = replace_users_segment(&out, "\\home\\");
 
     if let Some(user) = username {
         if !user.is_empty() {
@@ -363,6 +379,14 @@ mod tests {
         assert!(!clean.contains("TestUser"));
         assert!(clean.contains(r"C:\Users\<USER>\AppData"));
         assert!(clean.contains("C:/Users/<USER>/logs"));
+    }
+
+    #[test]
+    fn test_sanitize_masks_linux_home_paths() {
+        let raw = "Linux: /home/fedorauser/.local/share/antigravity/language_server_linux_x64";
+        let clean = sanitize_text(raw, Some("fedorauser"));
+        assert!(!clean.contains("fedorauser"));
+        assert!(clean.contains("/home/<USER>/.local/share/antigravity"));
     }
 
     #[test]
